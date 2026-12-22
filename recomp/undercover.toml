@@ -1,0 +1,95 @@
+# XenonRecomp config for the US default.xex with Title Update 3 applied (Title 45410876, Media 37D3322A),
+# the only build the app runs. tools/tu3.py writes the patched default.xex to out/private/tu3;
+# generated code goes to out/recomp/ppc.
+[main]
+file_path = "../out/private/tu3/default.xex"
+out_directory_path = "../out/recomp/ppc"
+switch_table_file_path = "../out/recomp/switch_tables.toml"
+
+skip_lr = false
+skip_msr = false
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_argument_as_local = false
+non_volatile_as_local = false
+
+# Register save/restore helpers (each found by a byte pattern that is unique in .text)
+restgprlr_14_address = 0x82E262F0
+savegprlr_14_address = 0x82E262A0
+restfpr_14_address = 0x82E26F5C
+savefpr_14_address = 0x82E26F10
+restvmx_14_address = 0x82E266A8
+savevmx_14_address = 0x82E26410
+restvmx_64_address = 0x82E2673C
+savevmx_64_address = 0x82E264A4
+
+# The C library's, used by the game (ProStreet's never were): they become the host's.
+setjmp_address = 0x82E27720
+longjmp_address = 0x82E27000
+
+# A table of the linker's or hypervisor's at the end of .text ("\\0HVE", then offsets), after the last routine.
+invalid_instructions = [
+    { data = 0x00485645, size = 0x794 }, # 83098218 to the end of .text (830989AC)
+]
+
+# Leaf routines (no .pdata) whose bounds the analysis can't work out.
+functions = [
+    # Jump tables that jump backwards, into code before them: the pieces belong to one routine.
+    { address = 0x823E47A8, size = 0x45C },  # blr at 823E4C00
+    # Ends at a bgt to the very next instruction, then a second exit: never stored its flag (+748).
+    { address = 0x8261E848, size = 0xBC },   # blr at 8261E900
+    # memset: cut at its first bdzlr, it left the last 1 or 2 bytes unset when length % 4 is 2 or 3.
+    { address = 0x82E26E70, size = 0xA0 },   # blr at 82E26F0C
+]
+
+# The frame handoff between the main thread and RenderThread: its busy-waits made to sleep
+# (src/runtime/waits.cpp; the order of its stores is tools/recomp.py's, ORDERED).
+# The main thread waits here for RenderThread to finish the frame before.
+[[midasm_hook]]
+name = "UcFrameFlagWait"
+address = 0x8275AAE8
+registers = []
+
+# The main thread has set the frame flag (832AAD00): right after the stw at 8275ABCC.
+[[midasm_hook]]
+name = "UcFrameFlagChanged"
+address = 0x8275ABD0
+registers = []
+
+# RenderThread has cleared it: right after the stw at 8275AA4C.
+[[midasm_hook]]
+name = "UcFrameFlagChanged"
+address = 0x8275AA50
+registers = []
+
+# The main thread asks RenderThread for the D3D device (831AA900 = 2).
+[[midasm_hook]]
+name = "UcFrameFlagChanged"
+address = 0x8275AC20
+registers = []
+
+# RenderThread waits for a frame: the end of its loop, before it reads the flag again.
+[[midasm_hook]]
+name = "UcRenderThreadWait"
+address = 0x8275A994
+registers = []
+
+# The main thread waits for that device (832AAD80).
+[[midasm_hook]]
+name = "UcDeviceWait"
+address = 0x8275AC28
+registers = []
+
+# RenderThread, in a frame: r4 commands are there to run (0: the main thread is still making them).
+[[midasm_hook]]
+name = "UcQueueEmpty"
+address = 0x8275AA34
+registers = ["r4"]
+
+# Aspect Ratio (src/runtime/aspect.cpp): a 3D view's horizontal scale, right after the call that works it out.
+[[midasm_hook]]
+name = "UcProjectionScale"
+address = 0x823C8904
+registers = ["f1", "r29"]

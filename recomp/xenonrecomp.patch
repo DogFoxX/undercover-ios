@@ -1,0 +1,518 @@
+diff --git a/XenonAnalyse/function.cpp b/XenonAnalyse/function.cpp
+index 34add40..28fe42d 100644
+--- a/XenonAnalyse/function.cpp
++++ b/XenonAnalyse/function.cpp
+@@ -137,6 +137,22 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
+ 
+             RESTORE_DATA();
+         }
++        else if (op == PPC_OP_CTR && xop == 528 && !isLink && JumpTables && JumpTables->count(addr))
++        {
++            // Known jump table: every label is a successor block of this function.
++            blockStack.pop_back();
++            for (size_t label : JumpTables->at(addr))
++            {
++                if (label < base || label >= base + size || fn.SearchBlock(label) != -1)
++                    continue;
++                auto& target = blocks.emplace_back(label - base, 0);
++                target.jumpTarget = true;
++                target.jumpSource = addr - base;
++                DEBUG(blocks.back().parent = blockBase);
++                blockStack.emplace_back(blocks.size() - 1);
++            }
++            RESTORE_DATA();
++        }
+         else if (op == PPC_OP_B || instruction == 0 || (op == PPC_OP_CTR && (xop == 16 || xop == 528))) // b, blr, end padding
+         {
+             if (!isLink)
+@@ -218,16 +234,39 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
+             return a.base < b.base;
+         });
+ 
++        // Code reached through a jump table may sit after gaps (inline table data,
++        // other entry points). Gaps are tolerated up to the furthest label of any
++        // jump table whose bctr lies in the already-accepted part of the function,
++        // grown to a fixed point. Tables reached via tail calls never qualify.
+         size_t discontinuity = -1;
+-        for (size_t i = 0; i < blocks.size() - 1; i++)
++        size_t allowEnd = 0;
++        for (;;)
+         {
+-            if (blocks[i].base + blocks[i].size >= blocks[i + 1].base)
++            discontinuity = -1;
++            size_t coverEnd = blocks[0].base + blocks[0].size;
++            for (size_t i = 0; i < blocks.size() - 1; i++)
+             {
+-                continue;
++                const auto& next = blocks[i + 1];
++                if (coverEnd >= next.base || next.base <= allowEnd)
++                {
++                    coverEnd = std::max(coverEnd, next.base + next.size);
++                    continue;
++                }
++
++                discontinuity = i + 1;
++                break;
++            }
++
++            size_t newAllow = allowEnd;
++            for (const auto& block : blocks)
++            {
++                if (block.jumpTarget && block.jumpSource < coverEnd)
++                    newAllow = std::max(newAllow, block.base);
+             }
+ 
+-            discontinuity = i + 1;
+-            break;
++            if (newAllow == allowEnd)
++                break;
++            allowEnd = newAllow;
+         }
+ 
+         if (discontinuity != -1)
+diff --git a/XenonAnalyse/function.h b/XenonAnalyse/function.h
+index 7df1c6a..b85fcda 100644
+--- a/XenonAnalyse/function.h
++++ b/XenonAnalyse/function.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstddef>
+ #include <vector>
++#include <unordered_map>
+ 
+ #ifdef _DEBUG
+ #define DEBUG(X) X
+@@ -16,6 +17,8 @@ struct Function
+         size_t base{};
+         size_t size{};
+         size_t projectedSize{ static_cast<size_t>(-1) }; // scratch
++        bool jumpTarget{ false }; // reached through a known jump table; may follow a gap
++        size_t jumpSource{}; // function-relative offset of that table's bctr
+         DEBUG(size_t parent{});
+ 
+         Block() 
+@@ -46,6 +49,10 @@ struct Function
+     {
+     }
+     
++    // Optional: bctr address -> jump table labels. When set, Analyze follows the
++    // labels of a known jump table instead of ending the block at the bctr.
++    inline static const std::unordered_map<size_t, std::vector<size_t>>* JumpTables = nullptr;
++
+     size_t SearchBlock(size_t address) const;
+     static Function Analyze(const void* code, size_t size, size_t base);
+ };
+diff --git a/XenonRecomp/CMakeLists.txt b/XenonRecomp/CMakeLists.txt
+index f5db6d1..94aa431 100644
+--- a/XenonRecomp/CMakeLists.txt
++++ b/XenonRecomp/CMakeLists.txt
+@@ -20,8 +20,10 @@ target_link_libraries(XenonRecomp PRIVATE
+ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+     target_compile_options(XenonRecomp PRIVATE -Wno-switch -Wno-unused-variable -Wno-null-arithmetic)
+ 
+-    # alias attribute not supported on Apple.
+-    if (NOT APPLE)
++    # alias attribute not supported on Apple. The output's target matters, not the
++    # host: set XENON_RECOMP_TARGET_APPLE=ON when generating code for iOS/macOS.
++    option(XENON_RECOMP_TARGET_APPLE "Generate code for Apple targets (no alias attributes)" OFF)
++    if (NOT APPLE AND NOT XENON_RECOMP_TARGET_APPLE)
+         target_compile_definitions(XenonRecomp PRIVATE XENON_RECOMP_USE_ALIAS)
+     endif()
+ endif()
+diff --git a/XenonRecomp/recompiler.cpp b/XenonRecomp/recompiler.cpp
+index fa91527..e1f9ecd 100644
+--- a/XenonRecomp/recompiler.cpp
++++ b/XenonRecomp/recompiler.cpp
+@@ -170,10 +170,41 @@ void Recompiler::Analyse()
+ 
+     for (auto& [address, size] : config.functions)
+     {
++        if (size == 0)
++        {
++            // size 0: find the extent by analysis (entry points known only from code pointers)
++            const size_t entry = address;
++            auto sec = std::find_if(image.sections.begin(), image.sections.end(),
++                [entry](const Section& s) { return entry >= s.base && entry < s.base + s.size; });
++            if (sec == image.sections.end())
++                continue;
++            auto& fn = functions.emplace_back(Function::Analyze(sec->data + (entry - sec->base), sec->base + sec->size - entry, entry));
++            image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
++            continue;
++        }
+         functions.emplace_back(address, size);
+         image.symbols.emplace(fmt::format("sub_{:X}", address), address, size, Symbol_Function);
+     }
+ 
++    // Let function analysis follow known jump tables (functions without .pdata).
++    static std::unordered_map<size_t, std::vector<size_t>> jumpTables;
++    // Tables are keyed by the start of the jump sequence; key the hook by its bctr.
++    for (auto& [addr, table] : config.switchTables)
++    {
++        for (uint32_t a = addr; a < addr + 64 * 4; a += 4)
++        {
++            auto* p = (const uint32_t*)image.Find(a);
++            if (!p)
++                break;
++            if (ByteSwap(*p) == 0x4E800420) // bctr
++            {
++                jumpTables[a].assign(table.labels.begin(), table.labels.end());
++                break;
++            }
++        }
++    }
++    Function::JumpTables = &jumpTables;
++
+     auto& pdata = *image.Find(".pdata");
+     size_t count = pdata.size / sizeof(IMAGE_CE_RUNTIME_FUNCTION);
+     auto* pf = (IMAGE_CE_RUNTIME_FUNCTION*)pdata.data;
+@@ -609,7 +640,7 @@ bool Recompiler::Recompile(
+     case PPC_INST_BCTR:
+         if (switchTable != config.switchTables.end())
+         {
+-            println("\tswitch ({}.u64) {{", r(switchTable->second.r));
++            println("\tswitch ({}.u32) {{", r(switchTable->second.r));
+ 
+             for (size_t i = 0; i < switchTable->second.labels.size(); i++)
+             {
+@@ -663,10 +694,14 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_BDNZF:
+-        // NOTE: assuming eq here as a shortcut because all the instructions in the game do that
++    case PPC_INST_BDNZT:
++    {
++        static const char* bits[] = { "lt", "gt", "eq", "so" };
++        bool wantTrue = insn.opcode->id == PPC_INST_BDNZT;
+         println("\t--{}.u64;", ctr());
+-        println("\tif ({}.u32 != 0 && !{}.eq) goto loc_{:X};", ctr(), cr(insn.operands[0] / 4), insn.operands[1]);
++        println("\tif ({}.u32 != 0 && {}{}.{}) goto loc_{:X};", ctr(), wantTrue ? "" : "!", cr(insn.operands[0] / 4), bits[insn.operands[0] % 4], insn.operands[1]);
+         break;
++    }
+ 
+     case PPC_INST_BEQ:
+         printConditionalBranch(false, "eq");
+@@ -801,6 +836,7 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_DCBF:
++    case PPC_INST_DCBST:
+         // no op
+         break;
+ 
+@@ -827,23 +863,23 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_DIVD:
+-        println("\t{}.s64 = {}.s64 / {}.s64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.s64 = ppc_divd({}.s64, {}.s64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+         break;
+ 
+     case PPC_INST_DIVDU:
+-        println("\t{}.u64 = {}.u64 / {}.u64;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u64 = ppc_divdu({}.u64, {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+ 
+     case PPC_INST_DIVW:
+-        println("\t{}.s32 = {}.s32 / {}.s32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.s32 = ppc_divw({}.s32, {}.s32);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+ 
+     case PPC_INST_DIVWU:
+-        println("\t{}.u32 = {}.u32 / {}.u32;", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.u32 = ppc_divwu({}.u32, {}.u32);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+         if (strchr(insn.opcode->name, '.'))
+             println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
+         break;
+@@ -1260,7 +1296,7 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_MFTB:
+-        println("\t{}.u64 = __rdtsc();", r(insn.operands[0]));
++        println("\t{}.u64 = PsGuestTimebase();", r(insn.operands[0]));  // 50 MHz from launch, as on the console
+         break;
+ 
+     case PPC_INST_MR:
+@@ -1339,6 +1375,12 @@ bool Recompiler::Recompile(
+         // no op
+         break;
+ 
++    case PPC_INST_EQV:
++        println("\t{}.u64 = ~({}.u64 ^ {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.compare<int32_t>({}.s32, 0, {});", cr(0), r(insn.operands[0]), xer());
++        break;
++
+     case PPC_INST_NOR:
+         println("\t{}.u64 = ~({}.u64 | {}.u64);", r(insn.operands[0]), r(insn.operands[1]), r(insn.operands[2]));
+         break;
+@@ -1556,6 +1598,14 @@ bool Recompiler::Recompile(
+         println("{}, {}.u32);", int32_t(insn.operands[1]), temp());
+         break;
+ 
++    case PPC_INST_STFSU:
++        printSetFlushMode(false);
++        println("\t{} = {} + {}.u32;", ea(), int32_t(insn.operands[1]), r(insn.operands[2]));
++        println("\t{}.f32 = float({}.f64);", temp(), f(insn.operands[0]));
++        println("\tPPC_STORE_U32({}, {}.u32);", ea(), temp());
++        println("\t{}.u32 = {};", r(insn.operands[2]), ea());
++        break;
++
+     case PPC_INST_STFSX:
+         printSetFlushMode(false);
+         println("\t{}.f32 = float({}.f64);", temp(), f(insn.operands[0]));
+@@ -1760,6 +1810,10 @@ bool Recompiler::Recompile(
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u32, simde_mm_add_epi32(simde_mm_load_si128((simde__m128i*){}.u32), simde_mm_load_si128((simde__m128i*){}.u32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+         break;
+ 
++    case PPC_INST_VADDSWS:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.s32, simde_mm_adds_epi32(simde_mm_load_si128((simde__m128i*){}.s32), simde_mm_load_si128((simde__m128i*){}.s32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
++        break;
++
+     case PPC_INST_VADDUWS:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u32, simde_mm_adds_epu32(simde_mm_load_si128((simde__m128i*){}.u32), simde_mm_load_si128((simde__m128i*){}.u32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+         break;
+@@ -1769,6 +1823,7 @@ bool Recompiler::Recompile(
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+         break;
+ 
++    case PPC_INST_VANDC:
+     case PPC_INST_VANDC128:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_andnot_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
+         break;
+@@ -1795,6 +1850,16 @@ bool Recompiler::Recompile(
+             println("simde_mm_load_ps({}.f32)));", v(insn.operands[1]));
+         break;
+ 
++    case PPC_INST_VCTUXS:
++    case PPC_INST_VCFPUXWS128:
++        printSetFlushMode(true);
++        print("\tsimde_mm_store_si128((simde__m128i*){}.u32, simde_mm_vctuxs(", v(insn.operands[0]));
++        if (insn.operands[2] != 0)
++            println("simde_mm_mul_ps(simde_mm_load_ps({}.f32), simde_mm_set1_ps({}))));", v(insn.operands[1]), 1u << insn.operands[2]);
++        else
++            println("simde_mm_load_ps({}.f32)));", v(insn.operands[1]));
++        break;
++
+     case PPC_INST_VCFSX:
+     case PPC_INST_VCSXWFP128:
+     {
+@@ -1831,7 +1896,18 @@ bool Recompiler::Recompile(
+ 
+     case PPC_INST_VCMPBFP:
+     case PPC_INST_VCMPBFP128:
+-        println("\t__builtin_debugtrap();");
++        // bounds compare: bit 31 set if a > b (or NaN), bit 30 set if a < -b (or NaN)
++        for (size_t i = 0; i < 4; i++)
++            println("\t{}.u32[{}] = ({}.f32[{}] <= {}.f32[{}] ? 0u : 0x80000000u) | ({}.f32[{}] >= -{}.f32[{}] ? 0u : 0x40000000u);",
++                vTemp(), i, v(insn.operands[1]), i, v(insn.operands[2]), i, v(insn.operands[1]), i, v(insn.operands[2]), i);
++        println("\t{} = {};", v(insn.operands[0]), vTemp());
++        if (strchr(insn.opcode->name, '.'))
++        {
++            println("\t{}.lt = 0;", cr(6));
++            println("\t{}.gt = 0;", cr(6));
++            println("\t{}.eq = ({}.u32[0] | {}.u32[1] | {}.u32[2] | {}.u32[3]) == 0;", cr(6), v(insn.operands[0]), v(insn.operands[0]), v(insn.operands[0]), v(insn.operands[0]));
++            println("\t{}.so = 0;", cr(6));
++        }
+         break;
+ 
+     case PPC_INST_VCMPEQFP:
+@@ -1875,6 +1951,12 @@ bool Recompiler::Recompile(
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu8(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+         break;
+ 
++    case PPC_INST_VCMPGTUW:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu32(simde_mm_load_si128((simde__m128i*){}.u32), simde_mm_load_si128((simde__m128i*){}.u32)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
++        if (strchr(insn.opcode->name, '.'))
++            println("\t{}.setFromMask(simde_mm_load_ps({}.f32), 0xF);", cr(6), v(insn.operands[0]));
++        break;
++
+     case PPC_INST_VCMPGTUH:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_cmpgt_epu16(simde_mm_load_si128((simde__m128i*){}.u16), simde_mm_load_si128((simde__m128i*){}.u16)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
+         break;
+@@ -2042,6 +2124,16 @@ bool Recompiler::Recompile(
+         }
+         break;
+ 
++    case PPC_INST_VPKSWSS:
++    case PPC_INST_VPKSWSS128:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.s16, simde_mm_packs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), simde_mm_load_si128((simde__m128i*){}.s32)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
++        break;
++
++    case PPC_INST_VPKUWUS:
++    case PPC_INST_VPKUWUS128:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.u16, simde_mm_packus_epu32_(simde_mm_load_si128((simde__m128i*){}.u32), simde_mm_load_si128((simde__m128i*){}.u32)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
++        break;
++
+     case PPC_INST_VPKSHUS:
+     case PPC_INST_VPKSHUS128:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_packus_epi16(simde_mm_load_si128((simde__m128i*){}.s16), simde_mm_load_si128((simde__m128i*){}.s16)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
+@@ -2088,6 +2180,7 @@ bool Recompiler::Recompile(
+         break;
+ 
+     case PPC_INST_VSEL:
++    case PPC_INST_VSEL128:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_or_si128(simde_mm_andnot_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)), simde_mm_and_si128(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8))));", v(insn.operands[0]), v(insn.operands[3]), v(insn.operands[1]), v(insn.operands[3]), v(insn.operands[2]));
+         break;
+ 
+@@ -2097,6 +2190,10 @@ bool Recompiler::Recompile(
+             println("\t{}.u8[{}] = {}.u8[{}] << ({}.u8[{}] & 0x7);", v(insn.operands[0]), i, v(insn.operands[1]), i, v(insn.operands[2]), i);
+         break;
+ 
++    case PPC_INST_VSLO:
++        println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_vslo(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8)));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]));
++        break;
++
+     case PPC_INST_VSLDOI:
+     case PPC_INST_VSLDOI128:
+         println("\tsimde_mm_store_si128((simde__m128i*){}.u8, simde_mm_alignr_epi8(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*){}.u8), {}));", v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]), 16 - insn.operands[3]);
+@@ -2212,6 +2309,20 @@ bool Recompiler::Recompile(
+             println("\t{} = {};", v(insn.operands[0]), vTemp());
+             break;
+ 
++        case 3: // 2 halfs (last word): x = hi, y = lo, z = 0, w = 1
++            println("\t{}.f32[3] = ppc_half_to_float({}.u16[1]);", vTemp(), v(insn.operands[1]));
++            println("\t{}.f32[2] = ppc_half_to_float({}.u16[0]);", vTemp(), v(insn.operands[1]));
++            println("\t{}.f32[1] = 0.0f;", vTemp());
++            println("\t{}.f32[0] = 1.0f;", vTemp());
++            println("\t{} = {};", v(insn.operands[0]), vTemp());
++            break;
++
++        case 5: // 4 halfs (last two words)
++            for (size_t i = 0; i < 4; i++)
++                println("\t{}.f32[{}] = ppc_half_to_float({}.u16[{}]);", vTemp(), 3 - i, v(insn.operands[1]), 3 - i);
++            println("\t{} = {};", v(insn.operands[0]), vTemp());
++            break;
++
+         default:
+             println("\t__builtin_debugtrap();");
+             break;
+diff --git a/XenonUtils/ppc_context.h b/XenonUtils/ppc_context.h
+index 31a86cd..979efb4 100644
+--- a/XenonUtils/ppc_context.h
++++ b/XenonUtils/ppc_context.h
+@@ -16,6 +16,10 @@
+ #include <x86/sse.h>
+ #include <x86/sse4.1.h>
+ 
++// The guest timebase (mftb): 50 MHz, counting from launch, as on the console.
++// Implemented by the runtime (kernel.cpp).
++extern "C" uint64_t PsGuestTimebase();
++
+ // SSE3 constants are missing from simde
+ #ifndef _MM_DENORMALS_ZERO_MASK
+ #define _MM_DENORMALS_ZERO_MASK 0x0040
+@@ -29,6 +33,30 @@
+ #define PPC_EXTERN_FUNC(x) extern PPC_FUNC(x)
+ #define PPC_WEAK_FUNC(x) __attribute__((weak,noinline)) PPC_FUNC(x)
+ 
++// PowerPC integer division never traps: dividing by zero (or INT_MIN by -1)
++// gives an undefined result. x86 would fault, so those cases return 0.
++inline int32_t ppc_divw(int32_t a, int32_t b) { return (b == 0 || (a == INT32_MIN && b == -1)) ? 0 : a / b; }
++inline uint32_t ppc_divwu(uint32_t a, uint32_t b) { return b == 0 ? 0 : a / b; }
++inline int64_t ppc_divd(int64_t a, int64_t b) { return (b == 0 || (a == INT64_MIN && b == -1)) ? 0 : a / b; }
++inline uint64_t ppc_divdu(uint64_t a, uint64_t b) { return b == 0 ? 0 : a / b; }
++
++// IEEE half -> float (used by vupkd3d128 for packed vertex data).
++inline float ppc_half_to_float(uint16_t h) {
++    uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 0x1F, man = h & 0x3FF, bits;
++    if (exp == 0) {
++        if (man == 0) bits = sign;
++        else {  // subnormal: normalise
++            exp = 127 - 15 + 1;
++            while (!(man & 0x400)) { man <<= 1; exp--; }
++            bits = sign | (exp << 23) | ((man & 0x3FF) << 13);
++        }
++    } else if (exp == 31) bits = sign | 0x7F800000 | (man << 13);
++    else bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
++    float f;
++    memcpy(&f, &bits, 4);
++    return f;
++}
++
+ #define PPC_FUNC_PROLOGUE() __builtin_assume(((size_t)base & 0x1F) == 0)
+ 
+ #ifndef PPC_LOAD_U8
+@@ -682,6 +710,63 @@ inline simde__m128i simde_mm_vctsxs(simde__m128 src1)
+     return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
+ }
+ 
++// ---- added for NFS ProStreet: vaddsws, vctuxs, vcmpgtuw, vpkuwus, vslo ----
++
++inline simde__m128i simde_mm_adds_epi32(simde__m128i a, simde__m128i b)
++{
++    alignas(16) int32_t x[4], y[4];
++    simde_mm_store_si128((simde__m128i*)x, a);
++    simde_mm_store_si128((simde__m128i*)y, b);
++    for (int i = 0; i < 4; i++)
++    {
++        int64_t s = int64_t(x[i]) + int64_t(y[i]);
++        x[i] = s > INT32_MAX ? INT32_MAX : (s < INT32_MIN ? INT32_MIN : int32_t(s));
++    }
++    return simde_mm_load_si128((simde__m128i*)x);
++}
++
++// Float -> unsigned word, saturating; NaN and negatives become 0.
++inline simde__m128i simde_mm_vctuxs(simde__m128 src)
++{
++    alignas(16) float f[4];
++    alignas(16) uint32_t r[4];
++    simde_mm_store_ps(f, src);
++    for (int i = 0; i < 4; i++)
++    {
++        float v = f[i];
++        if (!(v > 0.0f)) r[i] = 0;                       // also NaN
++        else if (v >= 4294967296.0f) r[i] = 0xFFFFFFFFu;
++        else r[i] = uint32_t(v);
++    }
++    return simde_mm_load_si128((simde__m128i*)r);
++}
++
++inline simde__m128i simde_mm_cmpgt_epu32(simde__m128i a, simde__m128i b)
++{
++    simde__m128i c = simde_mm_set1_epi32(INT_MIN);
++    return simde_mm_cmpgt_epi32(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
++}
++
++// Unsigned words -> unsigned halfwords with saturation (lo lanes first, like packus).
++inline simde__m128i simde_mm_packus_epu32_(simde__m128i lo, simde__m128i hi)
++{
++    simde__m128i m = simde_mm_set1_epi32(0xFFFF);
++    return simde_mm_packus_epi32(simde_mm_min_epu32(lo, m), simde_mm_min_epu32(hi, m));
++}
++
++// vslo: shift left by octets. Registers are stored element-reversed, so PPC byte 15
++// (holding the count) is storage byte 0 and a PPC left shift moves bytes to higher storage indices.
++inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b)
++{
++    alignas(16) uint8_t x[16], y[16], r[16];
++    simde_mm_store_si128((simde__m128i*)x, a);
++    simde_mm_store_si128((simde__m128i*)y, b);
++    int sh = (y[0] >> 3) & 0xF;
++    for (int i = 0; i < 16; i++)
++        r[i] = i >= sh ? x[i - sh] : 0;
++    return simde_mm_load_si128((simde__m128i*)r);
++}
++
+ inline simde__m128i simde_mm_vsr(simde__m128i a, simde__m128i b)
+ {
+     b = simde_mm_srli_epi64(simde_mm_slli_epi64(b, 61), 61);
+diff --git a/thirdparty/disasm/ppc-dis.c b/thirdparty/disasm/ppc-dis.c
+index 3e224b4..f83896e 100644
+--- a/thirdparty/disasm/ppc-dis.c
++++ b/thirdparty/disasm/ppc-dis.c
+@@ -5368,6 +5368,11 @@ powerpc_dialect(struct disassemble_info* info)
+             dialect |= PPC_OPCODE_64;
+     }
+ 
++    // The Xenon has VMX128 in the encodings the 405's integer multiply-accumulates use:
++    // vsldoi128 came out as "mullhwu.".
++    if (dialect & PPC_OPCODE_VMX_128)
++        dialect &= ~PPC_OPCODE_403;
++
+     info->private_data = (char*)0 + dialect;
+     return dialect;
+ }

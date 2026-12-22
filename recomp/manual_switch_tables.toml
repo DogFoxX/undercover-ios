@@ -1,0 +1,81 @@
+# Jump tables XenonAnalyse doesn't detect, appended to its output by tools/recomp.py.
+# All are offset tables without a bounds check (the compiler knew the index's range):
+#   lbzx (or lhzx) r0,(table),index ; target = (lis/addi base) + r0 ; bctr
+# A table ends where the next one's data starts; zeros that only pad it to 8 bytes are left out.
+
+# Table 0x820DD5A0, bctr at 8293C4B4, 9 cases (index is 6 bits of a word; 0..8 used).
+[[switch]]
+base = 0x8293C490
+r = 10
+default = 0x8293C4B8
+labels = [
+    0x8293C4B8, 0x8293C4C4, 0x8293C4D0, 0x8293C4DC, 0x8293C4E8,
+    0x8293C4F4, 0x8293C500, 0x8293C50C, 0x8293C51C,
+]
+
+# Table 0x820DD3E8, bctr at 8294A01C, 16 cases.
+[[switch]]
+base = 0x82949FF8
+r = 5
+default = 0x8294A020
+labels = [
+    0x8294A020, 0x8294A074, 0x8294A038, 0x8294A038, 0x8294A038,
+    0x8294A020, 0x8294A040, 0x8294A040, 0x8294A020, 0x8294A020,
+    0x8294A050, 0x8294A038, 0x8294A038, 0x8294A058, 0x8294A060,
+    0x8294A020,
+]
+
+# Table 0x820DD388, bctr at 82A212DC, 12 cases.
+[[switch]]
+base = 0x82A212B8
+r = 3
+default = 0x82A212E0
+labels = [
+    0x82A212E0, 0x82A212F0, 0x82A21300, 0x82A21310, 0x82A21320,
+    0x82A21330, 0x82A21340, 0x82A21350, 0x82A21360, 0x82A21370,
+    0x82A21380, 0x82A21390,
+]
+
+# Table 0x820DD608, bctr at 82B134B0, 15 cases.
+[[switch]]
+base = 0x82B1348C
+r = 6
+default = 0x82B1396C
+labels = [
+    0x82B1396C, 0x82B139A0, 0x82B13800, 0x82B138B4, 0x82B134B4,
+    0x82B135D8, 0x82B136F0, 0x82B13A70, 0x82B13B04, 0x82B13B70,
+    0x82B13BD4, 0x82B13C38, 0x82B139D4, 0x82B13A08, 0x82B13A3C,
+]
+
+# Table 0x820DD7F0, bctr at 82B56EA4, 8 cases.
+[[switch]]
+base = 0x82B56E80
+r = 7
+default = 0x82B56EA8
+labels = [
+    0x82B56EA8, 0x82B56EB4, 0x82B56EBC, 0x82B56EC8, 0x82B56ED4,
+    0x82B56EE0, 0x82B56F34, 0x82B56F40,
+]
+
+# Table 0x820DD7E0, bctr at 82B6B3C0, 13 cases (offsets in words).
+[[switch]]
+base = 0x82B6B39C
+r = 5
+default = 0x82B6B3C4
+labels = [
+    0x82B6B3C4, 0x82B6B428, 0x82B6B49C, 0x82B6B4B0, 0x82B6B4E8,
+    0x82B6B538, 0x82B6B594, 0x82B6B59C, 0x82B6B5A4, 0x82B6B5AC,
+    0x82B6B5B4, 0x82B6B5C8, 0x82B6B5DC,
+]
+
+# Table 0x8203C5F0, bctr at 82CE89C4, 16 cases.
+[[switch]]
+base = 0x82CE89A0
+r = 28
+default = 0x82CE89C8
+labels = [
+    0x82CE89C8, 0x82CE89C8, 0x82CE849C, 0x82CE89C8, 0x82CE89C8,
+    0x82CE89C8, 0x82CE89C8, 0x82CE849C, 0x82CE849C, 0x82CE89C8,
+    0x82CE849C, 0x82CE849C, 0x82CE89C8, 0x82CE89C8, 0x82CE89C8,
+    0x82CE89C8,
+]

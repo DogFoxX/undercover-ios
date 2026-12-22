@@ -1,0 +1,148 @@
+# How it works
+
+Undercover for iOS runs the Xbox 360 version of Need for Speed Undercover natively on an
+iPhone or iPad. It is not an emulator that interprets the console's code as it runs: the
+game's own program is translated ahead of time into C++, compiled for the phone's ARM CPU,
+and linked with a runtime that stands in for the Xbox 360's operating system, graphics
+chip and sound hardware.
+
+This page explains how, from the disc image to a running game.
+
+## What the repo has, and what it doesn't
+
+The repo holds no part of the game. To build the app you need your own copy of it:
+the US disc image (`.iso`) and Title Update 3. The build reads the game's program from them
+and recompiles it on your machine. At launch the app reads everything else, the cars,
+tracks, sounds and videos, from the same disc image, which you put on the phone.
+
+What the repo does have:
+
+| Folder | What |
+| --- | --- |
+| `src/runtime/` | The stand-in for the console: memory, the kernel and system library functions, threads, files, the GPU's command processor, audio, saves and DLC |
+| `src/gpu/` | The graphics: the console GPU's shaders, textures and render targets, done with Metal |
+| `src/app/` | The iOS app: the launcher, the game's screen, controllers, touch, gyro and audio output |
+| `src/core/` | Plain C++ the app uses: reading disc images, packages, zips, profiles and saves |
+| `recomp/` | The recompiler's settings for this game, and our changes to the recompiler |
+| `tools/` | The build: the scripts that go from the disc to the IPA |
+| `assets/` | The app's icon and images |
+
+## From the disc to the IPA
+
+`tools/build_ipa.py` runs every step (see [BUILD.md](BUILD.md)):
+
+1. **The game's program.** The Xbox 360 runs `default.xex`, an encrypted and compressed
+   PowerPC program on the disc. `tools/tu3.py` takes it out of the disc image and applies
+   Title Update 3's patch to it, so the app runs the game as last updated.
+2. **Recompiling it.** [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) turns each
+   of the program's PowerPC routines into a C++ function (`tools/recomp.py`, about 700 files
+   of generated code). This is called *static recompilation*: it happens once, at build
+   time, rather than while the game runs.
+3. **Compiling it for the phone.** That C++ is compiled with LLVM for arm64
+   (`tools/build_guest.py`), along with a small part of FFmpeg that decodes the console's
+   XMA audio (`tools/build_ffmpeg.py`).
+4. **The app.** The runtime, the renderer and the iOS app are compiled and linked with
+   them, and it is all packed into an unsigned IPA.
+
+All of this runs on Windows with LLVM and the iPhoneOS SDK, without a Mac.
+
+## Static recompilation
+
+The console's CPU is a 3-core PowerPC (Xenon). Each instruction of the game becomes a
+line of C++ that does the same thing on a structure that holds the CPU's registers.
+For example, `add r3, r4, r5` becomes `ctx.r3.u64 = ctx.r4.u64 + ctx.r5.u64;`. The C++
+compiler then optimises those functions like any other code, so they run at native speed.
+
+Some things the recompiler can't see on its own, so `recomp/` gives them to it:
+
+- **Where routines start and end.** A routine that is only reached through a pointer, or
+  that has no entry in the program's exception tables, has to be listed. `tools/recomp.py`
+  finds the pointers to code and recompiles until no new ones turn up, and it fails the
+  build if a routine looks cut short.
+- **Switch statements.** Their jump tables are found by XenonRecomp's analyser and by
+  `tools/find_inline_switches.py`, plus a few listed by hand.
+- **Instructions XenonRecomp didn't support yet, and jump tables in its analysis.**
+  These are our changes to it, in `recomp/xenonrecomp.patch`, applied by the build. See
+  [`recomp/NOTES.md`](../recomp/NOTES.md).
+- **Memory ordering.** The console's CPU, like ARM's, may reorder memory accesses, and the
+  game uses barrier instructions between its threads. The recompiler only leaves them as
+  comments, so `tools/recomp.py` turns each one into a real fence. Where the game hands frames
+  from its main thread to its render thread it has no barriers at all, since the Xbox CPU keeps
+  stores in order; `tools/recomp.py` adds them there.
+
+The console is big-endian and the iPhone little-endian, so every load and store of the
+game's memory swaps bytes. The game sees its own 4 GiB address space: the runtime reserves
+4 GiB of the phone's virtual memory and maps the game's addresses into it, so a game
+pointer is an offset from one base address.
+
+A recompiled function can be replaced: they are weak symbols, so a function of the same
+name in `src/runtime/` takes its place and can call the original. Hooks inside a function
+are listed in `recomp/undercover.toml`. That is how the game's busy-waits are made to
+sleep, and its `memcpy` and `memset` run natively.
+
+## The console, re-created
+
+At launch the runtime loads `default.xex` from the disc image into the game's memory
+(the code is already in the app, but the program's data comes from the disc), applies
+Title Update 3, and calls the game's entry point. From then on the game runs its own
+code and calls the console's system libraries for everything else. Those calls land in
+the runtime, which does the same thing with iOS. This is the same approach as *high-level
+emulation*:
+
+- **Kernel** (`kernel.cpp`, `threads.cpp`, `objects.cpp`, `waits.cpp`): the game's threads
+  are real threads, and its events, semaphores, timers and waits map onto the host's.
+- **Files** (`files.cpp`, `packages.cpp`): the game's paths are resolved to the disc image
+  (read in place, never unpacked), to Title Update 3's files, to DLC packages (read in place
+  as well), or to the app's folders for saves.
+- **XAM, the system library** (`xam.cpp`): the player's profile, controllers, saves and
+  DLC. Each profile in the launcher appears to the game as its own Xbox profile.
+- **Audio** (`audio.cpp`, `app/Audio.mm`): the game mixes its own sound, as on the
+  console. The runtime decodes its XMA streams with FFmpeg and plays the mix through iOS's
+  audio output.
+
+## Graphics
+
+The console's GPU (Xenos) is driven by command packets that the game's Direct3D library
+writes into a ring buffer. The runtime's command processor (`src/runtime/gpu.cpp`) reads
+that ring as the GPU would, and the Metal renderer (`src/gpu/metal/metal_renderer.mm`) draws
+what it asks for:
+
+- **Shaders.** The game's shaders are Xenos microcode. Each is decoded
+  (`src/gpu/shader.cpp`) and translated to Metal Shading Language (`src/gpu/msl.cpp`) the
+  first time it is used, then compiled by Metal and kept. That takes long enough to be seen, so
+  the app has a list of what the game uses (`assets/pipelines.txt`) and builds it all before the
+  game's first start. Vertex shaders read vertex data
+  straight from the game's memory, so nothing is copied.
+- **Textures.** The console stores textures tiled and big-endian, in formats of its own.
+  They are untiled and converted for Metal (`src/gpu/texture.cpp`) and kept. The pages
+  they are in are made read-only, so the renderer only looks at a texture again once the
+  game has written to its memory (`src/runtime/watch.cpp`).
+- **EDRAM and resolves.** The console draws into 10 MiB of fast on-chip memory (EDRAM) and
+  then copies ("resolves") the result to a texture. The renderer keeps render targets as
+  Metal textures and does the resolves as copies, or hands a texture over when a copy isn't
+  needed (`src/gpu/edram_targets.h`). Because EDRAM is small, the game draws its 3D view
+  in strips there; here it is drawn in one go (`src/runtime/tiling.cpp`).
+- **On top of the console's picture:** a higher resolution, anti-aliasing, MetalFX upscaling, and
+  frame rates other than 30 fps.
+  These are settings in the launcher and in the in-game menu.
+
+## The app
+
+- **The launcher** (`src/app/Launcher.mm`) finds the disc image, Title Update 3 and the DLC
+  in the app's folder (visible in the Files app), manages profiles and their saves, and holds
+  the settings.
+- **The game's screen** (`src/app/Game.mm`) runs the game, shows the in-game menu and the
+  performance overlay, and passes on controllers (GameController).
+
+## Cheats
+
+`src/runtime/cheats.cpp` hooks the game's own routines (addresses in `recomp/NOTES.md`): each is changed only while
+its cheat is on. The launcher reads the save's cash (`src/core/career.cpp`) but doesn't write saves:
+Set Cash waits in its settings until the Career is driven.
+
+## Not done yet
+
+The app and runtime come from the [ProStreet port](https://github.com/DogFoxX/prostreet-ios). What
+that one does with hooks in ProStreet's own routines has to be found again in Undercover: touch and
+gyro.
+`src/runtime/unported.cpp` stands in for them, and the launcher doesn't show their settings.

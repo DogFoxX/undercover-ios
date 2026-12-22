@@ -1,0 +1,47 @@
+# Build output and the IPAs
+out/
+builds/
+__pycache__/
+
+# Your machine's files: the toolchains, and where they and the game are
+toolchain/
+toolchain.yml
+
+# Logs from the app (log.txt and the like)
+log*.txt
+
+# The game's shaders: a phone's record (the build adds it to assets/pipelines.txt), and a dump of them
+pipelines.bin
+gpu_shaders*.txt
+
+# Pictures
+/Screenshot*.png
+screenshots/
+
+# The mods' downloads (see toolchain-example.yml: they are read from the mods folder)
+assets/mods/
+
+# Notes kept for development, not part of the public repo
+CLAUDE.md
+docs/DESIGN.md
+docs/MILESTONES.md
+docs/SAVES.md
+docs/XENOS_REFERENCE.md
+docs/TOUCH_CONTROLS_DESIGN.md
+
+# Development tools not needed to build the IPA (the desktop host and its probes)
+tests/
+src/gpu/soft/
+tools/build_host.py
+tools/build_core_test.py
+tools/check_msl.py
+tools/contact_sheet.py
+tools/gen_mods.py
+tools/gen_stubs.py
+tools/ppcdis.py
+tools/xexdump/analyse_probe.cpp
+version.json
+
+# Made by tools/recomp.py
+recomp/.undercover.gen.toml
+recomp/code_pointers.txt

@@ -1,0 +1,17 @@
+# Copy this file to toolchain.yml (at the project root, or anywhere with --toolchains <file>)
+# and fill in where things are on your machine. toolchain.yml isn't committed.
+# Relative paths are relative to the file itself. BUILD.md (docs/BUILD.md) says where to get each.
+
+game:
+  # Your own copy of the game: the US Xbox 360 disc image (Title ID 45410876, Media ID 37D3322A).
+  iso: D:/Undercover/Need for Speed - Undercover (USA) (En,Fr,Es).iso
+  # Title Update 3: a zip with the title-update packages, or the package for the US disc itself.
+  tu3: D:/Undercover/TU3.zip
+
+toolchains:
+  ios_sdk: toolchain/sdk/iPhoneOS27.2.sdk       # from Xcode, with tools/extract_sdk.py
+  xenonrecomp: toolchain/XenonRecomp             # git clone, commit ddd128b, with submodules
+  ffmpeg: toolchain/ffmpeg                       # git clone, tag n9.1
+  llvm: C:/Program Files/LLVM/bin
+  visual_studio: C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools
+  git_bash: C:/Program Files/Git/bin/bash.exe

@@ -1,0 +1,64 @@
+# Builds the IPA and makes a draft release of it, on a self-hosted runner: the build needs
+# the game, the iOS SDK and the toolchains, which only your own machine has (docs/BUILD.md,
+# "Building with GitHub Actions"). Started by hand only: from the Actions tab's "Run
+# workflow", or from VS Code's GitHub Actions extension.
+#
+# The version is version.yml's, as committed. The draft release's tag and title are that
+# version (no "v"), its notes are empty, and the IPA is attached. Publish it on GitHub.
+
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "Path to toolchain.yml on the runner's machine"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+
+jobs:
+  build:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TOOLCHAIN: ${{ inputs.toolchain }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false # keeps out/ from the last run, so only what changed is built again
+
+      - name: Read version.yml
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:TOOLCHAIN -PathType Leaf)) { throw "toolchain file not found: $env:TOOLCHAIN" }
+          $v = python tools/config.py version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$v" -Encoding ascii  # (utf8 would add a BOM in PowerShell 5)
+          Write-Output "Version $v"
+
+      - name: Check the version has no release yet
+        run: |
+          python tools/draft_release.py check "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build the IPA
+        run: |
+          python tools/build_ipa.py --toolchains "$env:TOOLCHAIN"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Create the draft release
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          python tools/draft_release.py create $v "builds/Undercover-$v.ipa"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
