@@ -1474,6 +1474,12 @@ static NSString* PSCash(int64_t cash) {
                                 help:@"Skips the story's videos"
                                   on:st.skipCareerVideos
                               action:@selector(skipCareer:)]];
+
+  s = [self card:@"Misc" in:page];
+  [s addArrangedSubview:[self toggle:@"Music in Free Roam"
+                                help:@"Plays the races' songs while you drive around. The original game has no music there"
+                                  on:st.freeRoamMusic
+                              action:@selector(freeRoamMusicChanged:)]];
 }
 
 // Of something that opens: to the right while it is closed, down while it is open.
@@ -1877,6 +1883,10 @@ static UIImage* PSChevron(BOOL open) {
 }
 - (void)skipStartup:(UISwitch*)sw {
   PSSettings.shared.skipStartupVideos = sw.on;
+  [PSSettings.shared save];
+}
+- (void)freeRoamMusicChanged:(UISwitch*)sw {
+  PSSettings.shared.freeRoamMusic = sw.on;
   [PSSettings.shared save];
 }
 - (void)skipStartScreen:(UISwitch*)sw {

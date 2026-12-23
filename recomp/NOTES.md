@@ -111,6 +111,23 @@ In the port: `aspect.cpp` (the wider picture: down to "World to screen"), `pictu
   Updated once a frame by `824C72C0` (r3: `[[832A9E94]]`). `HUD_SingleRace.fng` is there in free driving and in a race, its introduction too.
 - **Scenes** (NIS): `[8377A760]` is the one that plays, 0 without one. During it the game gives the car no actions; A is 78, skip.
 
+## Music
+
+EA's Pathfinder: `03SOUND.BIN`, `05SOUND.BIN` are the maps (`PFDx`), `04SOUND.BIN`, `06SOUND.BIN` very likely their streams.
+
+- **Is the player's own music on?** The audio manager `[832A9634]`: +0x42 what the console says, +0x48 the game took the music (videos), +0x49 the answer used. Set at boot by
+  `822D25C8` through `82E48E00` (message `7001B` to app FA: controller and locked, both 0 = the game has the music), later by notification `0A000003` (`822D4248`; 0 = the player's).
+  When it is on, bit 0x4000 of the music's flags `[832A974C]` is set each frame (`822E96E8`) and nothing starts.
+- **What plays**: a state machine in `SFXOBJ_MusicPlayer` (`822A8E38` each frame): `[[object + 0x38] + 0x30]`: +4 the state's routine, +0x1C its name (`Sound::MusicLogic::...`).
+  `Ready` (`822EA150`) is "nothing on": it goes to the menus' music, map, car select, race, pursuit, chase, battle. **There is no state for free driving.**
+- **Its numbers** (the object is updated by `822E96E8`): +0x2E0 pursuit (2: none), +0x2F4 the screen (0 driving, 6 a pursuit's result, 9 menus, 10 pause, 11 garage, 12 map), +0x2F8 the event (-1: none),
+  +0x3C4 what to play next, +0x3C8 what `Custom` plays. `[831B4724]`: 0 menus, 1 pursuit's, 3 licensed songs. Flags `[832A974C]`: 4 play, 8 change project, 0x10 kept through a pause, 0x20 stop,
+  0x200 leave, 0x1000 the song has ended, 0x40000 `Custom` is wanted.
+- **`Custom` (`822EAFD0`)** is for a script's song (messages `822E9320` start, `822E9358` stop). It yields to pursuits, pause and map, and ends by itself outside events.
+- **A race's song**: `822E9D08` (r3 the object, r4 2) shuffles without repeats, 27 songs; `82272150` ([[audio + 0xA4]], `ED621139`, index) gives the event. `82973048` plays it.
+- In the port: `free_music.cpp` (Music in Free Roam) uses `Custom` and the shuffle.
+- **To test pursuits**: `825BD668` (r3: heat) starts one, as a script does.
+
 ## Finding ProStreet's routines here
 
 The engine is the same with other addresses. D3D's device has the same layout (the fence's address at `+0x2A90`, the last fence issued at `+0x2A9C`, checked in `8292E530`), so has much of the code: compare the two programs' instructions with the addresses and offsets masked out.

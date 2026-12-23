@@ -792,7 +792,24 @@ GUEST_IMPORT(XamVoiceSubmitPacket) { RT_RETURN(ERROR_SUCCESS_); }
 
 // ------------------------------------------------------------------ messages to system apps
 
+// The console's own music player (app FA, "XMP"). The game asks it at boot who
+// has the music: with 0 and 0 it is the game. Any other answer, or none (it then
+// reads what is left on its stack), means the player listens to their own, and
+// the game keeps its music off for good.
+namespace {
+constexpr uint32_t kXmpApp = 0xFA;
+constexpr uint32_t kXmpSetPlaybackController = 0x7001A;  // (client, controller, 1: the game takes it, 0: gives it back)
+constexpr uint32_t kXmpGetPlaybackController = 0x7001B;  // (client, controller*, locked*)
+}  // namespace
+
 GUEST_IMPORT(XMsgInProcessCall) {
+  // (app, msg, arguments, 0)
+  if (ARG(3) == kXmpApp && ARG(4) == kXmpGetPlaybackController) {
+    uint32_t args = ARG(5);
+    St32(Ld32(args + 4), 0);
+    St32(Ld32(args + 8), 0);
+    RT_RETURN(ERROR_SUCCESS_);
+  }
   PS_LOG("xam", "XMsgInProcessCall(app %08X, msg %08X)", ARG(3), ARG(4));
   RT_RETURN(ERROR_NOT_FOUND_);
 }
@@ -806,6 +823,8 @@ GUEST_IMPORT(XMsgStartIORequest) {
   RT_RETURN(Complete(ARG(5), ERROR_NOT_FOUND_));
 }
 GUEST_IMPORT(XMsgStartIORequestEx) {
+  // Nobody else plays music here, so the game always gets it.
+  if (ARG(3) == kXmpApp && ARG(4) == kXmpSetPlaybackController) RT_RETURN(Complete(ARG(5), ERROR_SUCCESS_));
   PS_LOG("xam", "XMsgStartIORequestEx(app %08X, msg %08X)", ARG(3), ARG(4));
   RT_RETURN(Complete(ARG(5), ERROR_NOT_FOUND_));
 }

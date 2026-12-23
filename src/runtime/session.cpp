@@ -12,6 +12,7 @@
 
 #include "audio.h"
 #include "driving.h"
+#include "free_music.h"
 #include "gpu.h"
 #include "pause.h"
 #include "rt.h"
@@ -57,6 +58,7 @@ void Shutdown(const std::function<void()>& releaseRenderer) {
   LoaderReset();
   TouchReset();
   DrivingReset();
+  FreeRoamMusicReset();
   TouchDriveReset();
   MemoryShutdown();
   g_stopping = false;

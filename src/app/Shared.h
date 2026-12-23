@@ -74,6 +74,7 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) BOOL skipStartupVideos;
 @property(nonatomic) BOOL skipStartScreen;
 @property(nonatomic) BOOL skipCareerVideos;
+@property(nonatomic) BOOL freeRoamMusic;  // src/runtime/free_music.h
 // Cheats (src/runtime/cheats.h); from the launcher at Play, from the in-game menu at once.
 + (NSArray<NSString*>*)cheatNames;  // the switches, all off by default
 - (BOOL)cheat:(NSString*)name;

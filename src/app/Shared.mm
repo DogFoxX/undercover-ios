@@ -215,6 +215,7 @@ NSString* PSPlayTime(int64_t s) {
       s.skipStartupVideos = [d[@"skipStartupVideos"] boolValue];
       s.skipStartScreen = [d[@"skipStartScreen"] boolValue];
       s.skipCareerVideos = [d[@"skipCareerVideos"] boolValue];
+      s.freeRoamMusic = [d[@"freeRoamMusic"] boolValue];
       if ([d[@"cheats"] isKindOfClass:NSArray.class])
         for (NSString* name in PSSettings.cheatNames) [s setCheat:name on:[d[@"cheats"] containsObject:name]];
       if ([PSSettings.cheatMultipliers containsObject:d[@"costToState"]]) s.costToState = [d[@"costToState"] integerValue];
@@ -321,6 +322,7 @@ NSString* PSPlayTime(int64_t s) {
   self.skipStartupVideos = NO;
   self.skipStartScreen = NO;
   self.skipCareerVideos = NO;
+  self.freeRoamMusic = NO;
   _cheats = nil;
   self.costToState = 1;
   self.reputation = 1;
@@ -380,6 +382,7 @@ NSString* PSPlayTime(int64_t s) {
     @"skipStartupVideos" : @(self.skipStartupVideos),
     @"skipStartScreen" : @(self.skipStartScreen),
     @"skipCareerVideos" : @(self.skipCareerVideos),
+    @"freeRoamMusic" : @(self.freeRoamMusic),
     @"cheats" : [_cheats.allObjects sortedArrayUsingSelector:@selector(compare:)] ?: @[],
     @"costToState" : @(self.costToState),
     @"reputation" : @(self.reputation),

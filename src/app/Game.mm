@@ -38,6 +38,7 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/aspect.h"
 #include "../runtime/boot.h"
 #include "../runtime/files.h"
+#include "../runtime/free_music.h"
 #include "../runtime/game_speed.h"
 #include "../runtime/gpu.h"
 #include "../runtime/gyro.h"
@@ -2532,6 +2533,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     rt::SetMotionBlur(st.motionBlur);
     rt::SetMovieSkips(st.skipStartupVideos, st.skipCareerVideos);
     rt::SetSkipStartScreen(st.skipStartScreen);
+    rt::SetFreeRoamMusic(st.freeRoamMusic);
     PSApplyDriveBinds();  // Remapped driving controls (Controls tab, "Remap Controls")
     {  // Cheats
       rt::CheatChoice cheats;
