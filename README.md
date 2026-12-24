@@ -4,6 +4,12 @@
 
 <h3 align="center">NFS Undercover Xbox 360 recompiled to run natively on iOS</h3>
 
+<div align="center">
+
+[![Static Badge](https://img.shields.io/badge/Listed_on-PlayPorted-black?labelColor=%23d0275a)](https://playported.com/ports/4328-need-for-speed-undercover/)
+
+</div>
+
 > [!NOTE]
 > This project was built with the help of [Claude Code](https://claude.com/claude-code).
 
@@ -36,6 +42,7 @@ Need for Speed Undercover as an `.iso`, with Title Update 3.
    The ISO must be the US disc (Title ID `45410876`, Media ID `37D3322A`). Title Update 3 is
    required. Three DLC packs are supported: Challenge Series Expansion, Boss Car Bundle and
    Collector's Edition Upgrade.
+
 4. **Play.**
 
 ## Mods
@@ -48,11 +55,11 @@ the next Play. Many of an overhaul's options can also be changed while you play,
 Overhauls aren't in the app. Download them from their pages, and the app makes them fit this version of the game, on your
 device. They were made for the PC game; none of their programs are run.
 
-| Mod | What it changes | File | Free space to install | Kept |
-| --- | --- | --- | --- | --- |
-| [Director's Cut](https://nfsmods.xyz/mod/7696), by 5PKDrive | Lighting, handling, camera, police, rivals | `nfsucdirectorscutmod.zip` | about 50 MB | under 1 MB |
-| [Project Reformed](https://nfsmods.xyz/mod/1998), by LegSolo and the Reformed team | New cars, engine sounds, handling, lighting, skies, HUD, races, rivals | `Project R 8.0 (v1.2).rar` | about 750 MB | about 310 MB |
-| [Undercover Exposed](https://nfsmods.xyz/mod/4014), by needeka, dark55588 and the UCE Team | New cars, rivals, handling, nights with car lights, HUD, police, race barriers | `UCE 1.4.4.7z` | about 1.2 GB | about 1 GB |
+| Mod                                                                                        | What it changes                                                                | File                       | Free space to install | Kept         |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ | -------------------------- | --------------------- | ------------ |
+| [Director's Cut](https://nfsmods.xyz/mod/7696), by 5PKDrive                                | Lighting, handling, camera, police, rivals                                     | `nfsucdirectorscutmod.zip` | about 50 MB           | under 1 MB   |
+| [Project Reformed](https://nfsmods.xyz/mod/1998), by LegSolo and the Reformed team         | New cars, engine sounds, handling, lighting, skies, HUD, races, rivals         | `Project R 8.0 (v1.2).rar` | about 750 MB          | about 310 MB |
+| [Undercover Exposed](https://nfsmods.xyz/mod/4014), by needeka, dark55588 and the UCE Team | New cars, rivals, handling, nights with car lights, HUD, police, race barriers | `UCE 1.4.4.7z`             | about 1.2 GB          | about 1 GB   |
 
 1. Load the game's ISO in the app first: an overhaul is made from the download and your copy of the game.
 2. Put the files, as they are, in **On My iPhone → Undercover → mods** in the Files app. Or let the app look in a folder of
