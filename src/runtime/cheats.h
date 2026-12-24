@@ -64,6 +64,7 @@ constexpr int32_t kFullCash = 99999999;  // also the most Set Cash takes
 void SetCheats(const CheatChoice& choice);
 // While the game runs, from any thread.
 void ChangeCheats(const CheatChoice& choice);
+bool InfiniteNitrous();  // (for MW Physics, whose engine isn't the game's)
 // Set Cash: what the career's cash becomes, once, as soon as a career is being
 // played (its save's body isn't readable from outside). -1: nothing to do.
 void SetCashOnce(int32_t cash);

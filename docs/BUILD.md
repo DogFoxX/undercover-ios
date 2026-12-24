@@ -34,7 +34,7 @@ git -C toolchain/XenonRecomp checkout ddd128b
 git -C toolchain/XenonRecomp submodule update --init --recursive
 ```
 
-**FFmpeg** n9.1. Only its XMA decoder is built.
+**FFmpeg** n9.1. Only its XMA and MP3 decoders are built.
 
 ```powershell
 git clone --depth 1 --branch n9.1 https://github.com/FFmpeg/FFmpeg.git toolchain/ffmpeg
@@ -68,7 +68,7 @@ committed. A toolchain file kept elsewhere is passed with `--toolchains <file>`.
 The app's version is in `version.yml` at the project root:
 
 ```yaml
-version: 0.1.0
+version: 0.1.2
 ```
 
 It must be one to three numbers separated by dots, with `-1`, `-2` ... after them for a test build (`0.1.3-1`). `--version` overrides it for one build.
@@ -82,7 +82,7 @@ python tools/build_ipa.py
 Or, with a toolchain file elsewhere and another version:
 
 ```powershell
-python tools/build_ipa.py --toolchains D:/Undercover/toolchain.yml --version 0.1.1
+python tools/build_ipa.py --toolchains D:/Undercover/toolchain.yml --version 0.1.2
 ```
 
 The IPA is `builds/Undercover-<version>.ipa`. The first build takes a while: it builds
@@ -97,8 +97,15 @@ The steps, in order:
 3. `tools/tu3.py`: the game's program, with Title Update 3 applied, to `out/private/tu3`
 4. `tools/recomp.py`: the program recompiled to C++, in `out/recomp/ppc`
 5. `tools/build_guest.py`: that code compiled for arm64
-6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder (with a few changes, listed in that file)
+6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder (with a few changes, listed in that file), and its MP3 decoder for the mods' sounds
 7. The app, linked and packed into the IPA
+
+The mods need nothing from you here:
+
+- The overhauls are never in the IPA: the app makes them on the phone from the player's own downloads (`src/modbuild`).
+- MW Physics and Music in Free Roam are code of the app.
+- HD UI is only in the IPA if its files are in `out/mods/app` (`hdui.pak`, `buttons_xbox.pak`, `buttons_ps.pak`). The scripts
+  that make them aren't in the repo. Without them the build says so and goes on, and the app doesn't show HD UI.
 
 The app builds the game's shaders before its first start, from a list (`assets/pipelines.txt`). What
 a phone met beyond that list is in `cache/pipelines.bin`, in the app's folder in the Files app. Put that

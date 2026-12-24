@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace rt {
 
@@ -19,6 +20,10 @@ void Unmount(const std::string& drive);
 // Start screen first shows) and the career cutscenes/tutorials as missing, so
 // the game moves straight past them.
 void SetMovieSkips(bool startup, bool career);
+// A mod's own files, read in place of the disc's (before Boot): the packs they are in, and names left out.
+void SetModFiles(const std::vector<std::string>& packs, const std::vector<std::string>& without = {});
+// One of them, or its first `most` bytes (`size`: how many it has); empty: not there.
+std::vector<uint8_t> ReadModFile(const std::string& name, size_t most = SIZE_MAX, uint64_t* size = nullptr);
 // Steady-clock nanoseconds when the Start screen's background movie first
 // opened this session (0 before): an anchor for scripted desktop input.
 int64_t StartScreenTime();

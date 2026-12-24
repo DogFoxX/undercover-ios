@@ -73,7 +73,7 @@ extern std::atomic<uint64_t> g_timedChecks[kTimedChecks];
 // The renderer may be holding that store until a render pass ends: it lets go.
 bool WaitGpuEvent(const std::function<bool()>& done, std::chrono::milliseconds most, uint32_t addr = 0,
                   const std::function<bool(uint32_t)>& reached = nullptr);
-// The main thread's waits for the sun's occlusion query (waits.cpp) since the last call.
+// The main thread's waits for the adverts' occlusion queries (waits.cpp) since the last call.
 void QueryWaits(uint64_t* waits, uint64_t* ns);
 // A game thread waits for a fence, which one isn't known: held ones go.
 void GpuFlushWanted();

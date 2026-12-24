@@ -19,9 +19,10 @@ What the repo does have:
 
 | Folder | What |
 | --- | --- |
-| `src/runtime/` | The stand-in for the console: memory, the kernel and system library functions, threads, files, the GPU's command processor, audio, saves and DLC |
+| `src/runtime/` | The stand-in for the console: memory, the kernel and system library functions, threads, files, the GPU's command processor, audio, saves and DLC; also the cheats and what the mods change in the game |
 | `src/gpu/` | The graphics: the console GPU's shaders, textures and render targets, done with Metal |
 | `src/app/` | The iOS app: the launcher, the game's screen, controllers, touch, gyro and audio output |
+| `src/modbuild/` | The mods: makes the PC mods' downloads into files for the Xbox 360 version, on the phone |
 | `src/core/` | Plain C++ the app uses: reading disc images, packages, zips, profiles and saves |
 | `recomp/` | The recompiler's settings for this game, and our changes to the recompiler |
 | `tools/` | The build: the scripts that go from the disc to the IPA |
@@ -40,7 +41,7 @@ What the repo does have:
    time, rather than while the game runs.
 3. **Compiling it for the phone.** That C++ is compiled with LLVM for arm64
    (`tools/build_guest.py`), along with a small part of FFmpeg that decodes the console's
-   XMA audio (`tools/build_ffmpeg.py`).
+   XMA audio and the mods' MP3s (`tools/build_ffmpeg.py`).
 4. **The app.** The runtime, the renderer and the iOS app are compiled and linked with
    them, and it is all packed into an unsigned IPA.
 
@@ -112,7 +113,8 @@ what it asks for:
   first time it is used, then compiled by Metal and kept. That takes long enough to be seen, so
   the app has a list of what the game uses (`assets/pipelines.txt`) and builds it all before the
   game's first start. Vertex shaders read vertex data
-  straight from the game's memory, so nothing is copied.
+  straight from the game's memory, so nothing is copied. The console's GPU makes zero times anything
+  zero, also zero times infinity; the translated shaders do the same where it can matter.
 - **Textures.** The console stores textures tiled and big-endian, in formats of its own.
   They are untiled and converted for Metal (`src/gpu/texture.cpp`) and kept. The pages
   they are in are made read-only, so the renderer only looks at a texture again once the
@@ -122,6 +124,9 @@ what it asks for:
   Metal textures and does the resolves as copies, or hands a texture over when a copy isn't
   needed (`src/gpu/edram_targets.h`). Because EDRAM is small, the game draws its 3D view
   in strips there; here it is drawn in one go (`src/runtime/tiling.cpp`).
+- **Shadows.** The game draws three shadow maps and copies them side by side into one texture. Once
+  two frames did that the same way, they are drawn straight into their places, and the world's geometry that
+  lies outside a map is left out (`src/gpu/shadow_cull.h`). The shadows stay the same, for less work and heat.
 - **On top of the console's picture:** a higher resolution, anti-aliasing, MetalFX upscaling, and
   frame rates other than 30 fps.
   These are settings in the launcher and in the in-game menu.
@@ -139,6 +144,27 @@ what it asks for:
 `src/runtime/cheats.cpp` hooks the game's own routines (addresses in `recomp/NOTES.md`): each is changed only while
 its cheat is on. The launcher reads the save's cash (`src/core/career.cpp`) but doesn't write saves:
 Set Cash waits in its settings until the Career is driven.
+
+## Mods
+
+The overhauls are mods for the PC game. The app has none of their files: it takes the player's own downloads.
+
+- **Installing** (`src/app/Mods.mm`, `src/modbuild/`). The app looks for the downloads, tells them apart by what is in them,
+  and reads them as they are (zip, 7z, rar) without running anything. The PC and the Xbox 360 version keep the same data in
+  different forms, so it is converted: values in the game's databases to tables of changes (`mods.dat`), pictures, cars,
+  sounds and map sections to the console's formats, in packs. What the mod is compared with comes from the player's disc image.
+  The disc image itself is never changed.
+- **In the game** (`src/runtime/`). As the game reads a database, the changes are written into it before it is used
+  (`mods.cpp`). Files that a mod replaces or adds are given in place of the disc's (`files.cpp`), pictures as the game makes its
+  textures (`hd_textures.cpp`), which is also how HD UI works. What the mods' PC plugins do is code of this port:
+  Undercover Exposed's car lights (`car_lights.cpp`), for one.
+- **While playing** (`mods_live.cpp`). An option changed in the in-game menu makes both versions of the databases, compares them,
+  and writes the differences into the game's own records between two frames. What the game only reads as it starts, new
+  cars for example, waits for the next Play; the menu leaves those options to the launcher.
+- **Project Reformed's ReShade presets** are done again as passes over the finished frame (`src/gpu/looks.h`).
+- **MW Physics** (`src/runtime/mw/`) is the PC plugin's own code, under its own licence. The game makes its engine, gearbox,
+  suspension and tyres as always, then their tables of functions are swapped for the plugin's.
+- **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
 
 ## Not done yet
 

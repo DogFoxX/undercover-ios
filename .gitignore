@@ -34,6 +34,7 @@ tests/
 src/gpu/soft/
 tools/build_host.py
 tools/build_core_test.py
+tools/build_modbuild_test.py
 tools/check_msl.py
 tools/contact_sheet.py
 tools/gen_mods.py

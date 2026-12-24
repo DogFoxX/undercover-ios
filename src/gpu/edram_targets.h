@@ -84,6 +84,13 @@ inline bool DrawsOnWithDepth(uint32_t need, uint32_t colourRows, uint32_t passRo
   return need <= passRows && colourRows == passRows;
 }
 
+// The other way round: a draw that writes no colour goes on in the open pass that
+// has its depth target, whatever colour targets that has (its pipeline has their
+// formats, and writes none of them), when the pass has the rows it needs. The game
+// draws some things depth first, then colour, by turns: until 0.1.1 each turn began
+// a pass, ~30 a frame, with colour and depth stored and loaded again.
+inline bool DrawsOnWithColour(uint32_t need, uint32_t passRows) { return need <= passRows; }
+
 // Whether a fence that comes inside an open pass is held until the pass ends.
 // (Until 0.0.9 b15 each ended the pass, so the next draw stored and loaded its
 // targets again.) Not when something waits for it, and not when the GPU has

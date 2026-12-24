@@ -159,11 +159,26 @@ PPC_FUNC(sub_8292E530) {
   last = std::chrono::steady_clock::now();
 }
 
-// The sun's glare: sub_82750DB8, on the main thread, asks D3D for its occlusion
-// query's count (GetData, sub_82941810: 1 while it isn't there) in a loop with no
-// pause, until the GPU has drawn that far: up to ~19 ms of a 21 ms frame on the
-// phone (0.1.0-7). It sleeps until one of the GPU's events makes GetData's own test
-// pass, and asks again after 4 ms regardless.
+// The in-game adverts: an occlusion query around the draws of each one in view (up to
+// 35, table 836D9E10) counts how much of it is seen, for the impressions of Massive's
+// ad client, a service that has closed. Nothing else reads the counts (82750B80, only
+// from 8274FEE8). The main thread waits for the frame before's: on the phone at 60 fps
+// that took busy stretches from 58 fps to 51 (0.1.1). So the queries aren't made: their
+// begin does nothing (their end then does neither), and the adverts are drawn as ever.
+// The sun's glare has a query of its own (827774D8), which never waits.
+bool AdQueries() {
+  static const bool on = getenv("PS_AD_QUERIES") != nullptr;  // (as to 0.1.1)
+  return on;
+}
+PPC_FUNC_IMPL(__imp__sub_82750988);
+PPC_FUNC(sub_82750988) {
+  if (AdQueries()) __imp__sub_82750988(ctx, base);
+}
+
+// With PS_AD_QUERIES: sub_82750DB8, on the main thread, asks D3D for such a query's
+// count (GetData, sub_82941810: 1 while it isn't there) in a loop with no
+// pause, until the GPU has drawn that far. It sleeps until one of the GPU's events
+// makes GetData's own test pass, and asks again after 4 ms regardless.
 namespace {
 std::atomic<uint64_t> g_queryWaits{0}, g_queryWaitNs{0};
 }

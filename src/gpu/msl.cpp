@@ -1,9 +1,11 @@
 #include "msl.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <set>
 
 #include "xenos.h"
@@ -72,6 +74,11 @@ static inline float xe_snorm(uint v, uint bits) {
   return max(float(s) / float((1u << (bits - 1u)) - 1u), -1.0f);
 }
 static inline float xe_sint(uint v, uint bits) { return float(int(v << (32u - bits)) >> (32u - bits)); }
+// An operand of a multiply, where it may be infinite or not a number: 0 if the other one is 0 (Gen::Times).
+static inline float xe_z(float a, float b) { return select(a, 0.0f, b == 0.0f); }
+static inline float2 xe_z(float2 a, float2 b) { return select(a, float2(0.0f), b == float2(0.0f)); }
+static inline float3 xe_z(float3 a, float3 b) { return select(a, float3(0.0f), b == float3(0.0f)); }
+static inline float4 xe_z(float4 a, float4 b) { return select(a, float4(0.0f), b == float4(0.0f)); }
 static inline bool xe_bool(thread const XeK& k, uint i) { return ((k.m->bools[i >> 5] >> (i & 31u)) & 1u) != 0u; }
 )MSL";
 
@@ -115,7 +122,19 @@ class Gen {
   }
 
   std::string Program() {
+    loops_ = hasFlow_ && !ForwardOnly();
+    if (!loops_) return Once();
+    // (parts may be run again or in another order: what a register may hold is looked for until nothing is added)
     std::string o;
+    for (std::array<uint8_t, 65> before;;) {
+      before = open_;
+      o = Once();
+      if (open_ == before) return o;
+    }
+  }
+  std::string Once() {
+    std::string o;
+    SetValue(0, true, 15, nullptr);  // (each register starts with a value of its own)
     if (!hasFlow_) {
       for (const CfInstr& c : s_.cf) {
         if (!c.isExec()) continue;
@@ -204,9 +223,13 @@ class Gen {
   std::string Forward() {
     std::string o;
     std::vector<size_t> open;
+    std::vector<Values> before;
     for (size_t i = 0; i < s_.cf.size(); i++) {
       while (!open.empty() && open.back() == i) {
         open.pop_back();
+        maybe_--;
+        Unsure(before.back());
+        before.pop_back();
         o += std::string(2 + 2 * open.size(), ' ') + "}\n";
       }
       const std::string ind(2 + 2 * open.size(), ' ');
@@ -214,6 +237,8 @@ class Gen {
       if (c.op() == CfOp::kCondJmp) {
         o += ind + "if (" + JumpIf(c, false) + ") {\n";
         open.push_back(c.target());
+        before.push_back(value_);
+        maybe_++;
       } else if (c.isExec()) {
         o += Exec(c, ind);
         if (c.endsShader()) break;
@@ -279,6 +304,118 @@ class Gen {
     if (pixel_) regCount_ = std::max(regCount_, 16u);  // interpolators land in r0..r15
   }
 
+  // ---- Zero times anything is zero on the 360's GPU, also times infinity or what is not a number; Metal gives
+  // "not a number", which is drawn black. The game counts on it: it normalizes vectors that are zero (a mesh
+  // without tangents: rsq(0) = infinity, times 0). So a multiply's operand that may be infinite is made 0 where
+  // the other one is (xe_z). To keep that off the many that can't be, open_ follows which components of which
+  // registers may hold such a value: from the operations that make one of an ordinary number (Scalar), on through
+  // all that is worked out of them. Constants, vertices, textures and interpolators are taken as ordinary.
+  std::array<uint8_t, 65> open_{};  // a bit a component; [64]: ps
+  int maybe_ = 0;                   // in a part that may not run: a write adds to what was there
+
+  uint32_t OpenTemp(uint32_t idx, bool rel) const {
+    if (!rel) return open_[idx & 63];
+    uint32_t m = 0;
+    for (int i = 0; i < 64; i++) m |= open_[i];
+    return m;
+  }
+  uint32_t OpenOperand(const AluInstr& a, int i) const {
+    if (!a.srcIsTemp(i)) return 0;
+    const uint32_t m = OpenTemp(a.srcReg(i) & 0x3F, a.srcReg(i) & 0x40), swz = a.swizzle(i);
+    uint32_t o = 0;
+    for (int k = 0; k < 4; k++) o |= (m >> (((swz >> (2 * k)) + k) & 3) & 1) << k;
+    return o;
+  }
+  void SetOpen(uint32_t idx, bool rel, uint32_t mask, uint32_t open) {
+    for (uint32_t i = rel ? 0 : idx & 63; i <= (rel ? 63 : idx & 63); i++) {
+      if (!maybe_ && !loops_ && !rel) open_[i] &= uint8_t(~mask);
+      open_[i] |= uint8_t(mask & open);
+    }
+  }
+  // Which value a register's component holds, for the one case that would otherwise put xe_z nearly everywhere:
+  // a vector normalized, v * rsq(dot(v, v)), is ordinary again (rsq(0) times 0 is 0), and so is x * rcp(x). True
+  // but for a v so short that its square is lost (under 1e-19), which no interpolated vector or texel is.
+  struct Value {
+    uint32_t id = 0;  // 0: not known
+    enum : uint8_t { kAny, kSum, kInverse, kRoot } kind = kAny;
+    uint32_t of[8] = {};  // kSum: what is added up, a value or its square; kInverse: 1 / such a sum, or 1 / its
+                          // root; kRoot: the root of of[0]
+    bool Has(uint32_t v) const { return v && std::find(of, of + 8, v) != of + 8; }
+    bool Undoes(const Value& v) const {
+      return kind == kInverse && (Has(v.id) || (v.kind == kRoot && Has(v.of[0])));
+    }
+    void Add(uint32_t v) {
+      if (uint32_t* free = std::find(of, of + 8, 0u); free != of + 8 && !Has(v)) *free = v;
+    }
+    void Add(const Value& v) {
+      if (v.kind == kSum)
+        for (uint32_t i : v.of) if (i) Add(i);
+      Add(v.id);
+    }
+  };
+  std::array<std::array<Value, 4>, 65> value_;  // [64][0]: ps
+  uint32_t lastId_ = 0;
+  bool loops_ = false;  // parts may run again (Program): none of this is kept then
+
+  Value OperandValue(const AluInstr& a, int i, int k) const {
+    if (!a.srcIsTemp(i) || (a.srcReg(i) & 0x40)) return {};
+    return value_[a.srcReg(i) & 0x3F][((a.swizzle(i) >> (2 * k)) + k) & 3];
+  }
+  bool OperandAbs(const AluInstr& a, int i) const { return a.srcIsTemp(i) ? a.srcReg(i) & 0x80 : a.absConstants(); }
+  void SetValue(uint32_t idx, bool rel, uint32_t mask, const Value* v) {
+    for (uint32_t i = rel ? 0 : idx; i <= (rel ? 63 : idx); i++)
+      for (int k = 0; k < 4; k++)
+        if (mask >> k & 1) {
+          value_[i][k] = v && !rel ? v[k] : Value{};
+          if (!value_[i][k].id) value_[i][k].id = ++lastId_;
+        }
+  }
+  // At the end of a part that may not have run: what it wrote may be that, or what was there before.
+  using Values = std::array<std::array<Value, 4>, 65>;
+  void Unsure(const Values& before) {
+    for (size_t i = 0; i < value_.size(); i++)
+      for (int k = 0; k < 4; k++)
+        if (value_[i][k].id != before[i][k].id) value_[i][k] = Value{++lastId_};
+  }
+  // The operands of a multiply, x and y, with that rule.
+  static std::string Zeroed(const std::string& x, const std::string& y, bool open) {
+    return open ? "xe_z(" + x + ", " + y + ")" : x;
+  }
+  static std::string Times(const std::string& x, const std::string& y, bool openX, bool openY) {
+    return Zeroed(x, y, openX) + " * " + Zeroed(y, x, openY);
+  }
+  static uint32_t All(uint32_t m) { return m ? 15 : 0; }
+  // Which components of a vector operation's result may be infinite or not a number, by its operands'.
+  static uint32_t VectorOpen(uint32_t op, uint32_t n1, uint32_t n2, uint32_t n3) {
+    switch (op) {
+      case 0: case 1: case 2: case 3: case 29: return n1 | n2;
+      case 8: case 9: case 10: return n1;
+      case 11: return n1 | n2 | n3;
+      case 12: case 13: case 14: return n2 | n3;
+      case 15: case 18: return All(n1 | n2);
+      case 16: return All((n1 | n2) & 7);
+      case 17: return All(((n1 | n2) & 3) | (n3 & 1));
+      case 19: return All(n1);
+      case 20: case 21: case 22: case 23: return All(n1 & 1);
+      case 28: return ((n1 | n2) & 2) | (n1 & 4) | (n2 & 8);
+      default: return 0;  // comparisons, kills
+    }
+  }
+  // The same for a scalar one, of A, B and ps. log, rcp and rsq (uncapped) give one by themselves, sqrt of
+  // something negative too; exp is kept under infinity where it is made.
+  static bool ScalarOpen(uint32_t op, bool A, bool B, bool ps, bool positive) {
+    switch (op) {
+      case 16: case 19: case 22: return true;
+      case 21: case 40: return A || !positive;
+      case 14: return A;
+      case 0: case 2: case 5: case 6: case 23: case 24: case 25: return A || B;
+      case 1: case 3: case 4: case 26: return A || ps;
+      case 11: case 12: case 13: case 15: case 17: case 18: case 20: case 31: case 32: case 34: case 48: case 49: return A;
+      case 50: return ps;
+      default: return false;  // comparisons, kills
+    }
+  }
+
   std::string Temp(uint32_t idx, bool rel) const {
     if (rel) return Fmt("r[(%u + aL) & 63]", idx);
     if (idx >= regCount_) return "r[" + std::to_string(regCount_ - 1) + "]";  // out of range (should not happen)
@@ -336,6 +473,7 @@ class Gen {
       in += "  ";
     }
     o += in + "{\n";
+    maybe_ += a.isPredicated();
     std::string b = in + "  ";
     int nv = VectorOperands(vop);
     bool needVector = vm || a.isExport() || (vop >= 20 && vop <= 27) || vop == 29;
@@ -346,11 +484,47 @@ class Gen {
     if (scalarValid && ScalarUsesSrc3(sop)) o += b + Fmt("float4 t3 = %s;\n", Operand(a, 3).c_str());
     o += b + "bool np = p;\n" + b + "int na0 = a0;\n";
     // ---- vector
+    uint32_t n1 = OpenOperand(a, 1), n2 = nv > 1 ? OpenOperand(a, 2) : 0, n3 = OpenOperand(a, 3);
+    uint32_t vopen = 0;
+    Value vvalue[4], svalue;
     if (needVector) {
+      vopen = VectorOpen(vop, n1, n2, n3);
+      const bool alike = nv > 1 && a.negate(1) == a.negate(2) && OperandAbs(a, 1) == OperandAbs(a, 2);
+      Value x[4], y[4], sum;
+      bool same = alike;  // the operands of a dot product
+      const int nd = vop == 15 ? 4 : vop == 16 ? 3 : vop == 17 ? 2 : 0;
+      for (int k = 0; k < 4; k++) {
+        x[k] = OperandValue(a, 1, k);
+        if (nv > 1) y[k] = OperandValue(a, 2, k);
+        if (k < nd) same &= x[k].id && x[k].id == y[k].id;
+      }
+      for (int k = 0; k < 4; k++) {
+        const bool square = alike && x[k].id && x[k].id == y[k].id;
+        Value& v = vvalue[k];
+        if ((vop == 2 || vop == 3) && square) v = x[k];  // a move
+        if (vop == 0) {
+          if (!a.negate(1)) v.Add(x[k]);
+          if (!a.negate(2)) v.Add(y[k]);
+        }
+        if ((vop == 1 || vop == 11) && square) v.Add(x[k].id);
+        if (vop == 11 && !a.negate(3)) v.Add(OperandValue(a, 3, k));
+        if (k < nd && same) sum.Add(x[k].id);
+        if (vop == 1 || vop == 11)
+          if ((x[k].Undoes(y[k]) && !(n2 >> k & 1)) || (y[k].Undoes(x[k]) && !(n1 >> k & 1)))
+            if (vop == 1 || !(n3 >> k & 1)) vopen &= ~(1u << k);
+      }
+      if (vop == 17 && !a.negate(3)) sum.Add(OperandValue(a, 3, 0));
+      if (nd) for (Value& v : vvalue) v = sum;
+      for (Value& v : vvalue)
+        if (!v.id && v.of[0]) v.id = ++lastId_, v.kind = Value::kSum;
+      if (a.vectorClamp()) {
+        vopen = 0;
+        for (Value& v : vvalue) v = {};
+      }
       std::string v;
       switch (vop) {
         case 0: v = "s1 + s2"; break;
-        case 1: v = "s1 * s2"; break;
+        case 1: v = Times("s1", "s2", n1 & vm, n2 & vm); break;
         case 2: v = "select(s2, s1, s1 >= s2)"; break;
         case 3: v = "select(s2, s1, s1 < s2)"; break;
         case 4: v = "select(float4(0.0f), float4(1.0f), s1 == s2)"; break;
@@ -360,13 +534,13 @@ class Gen {
         case 8: v = "s1 - floor(s1)"; break;
         case 9: v = "trunc(s1)"; break;
         case 10: v = "floor(s1)"; break;
-        case 11: v = "fma(s1, s2, s3)"; break;
+        case 11: v = "fma(" + Zeroed("s1", "s2", n1 & vm) + ", " + Zeroed("s2", "s1", n2 & vm) + ", s3)"; break;
         case 12: v = "select(s3, s2, s1 == 0.0f)"; break;
         case 13: v = "select(s3, s2, s1 >= 0.0f)"; break;
         case 14: v = "select(s3, s2, s1 > 0.0f)"; break;
-        case 15: v = "float4(dot(s1, s2))"; break;
-        case 16: v = "float4(dot(s1.xyz, s2.xyz))"; break;
-        case 17: v = "float4(s1.x * s2.x + s1.y * s2.y + s3.x)"; break;
+        case 15: v = "float4(dot(" + Zeroed("s1", "s2", n1) + ", " + Zeroed("s2", "s1", n2) + "))"; break;
+        case 16: v = "float4(dot(" + Zeroed("s1.xyz", "s2.xyz", n1 & 7) + ", " + Zeroed("s2.xyz", "s1.xyz", n2 & 7) + "))"; break;
+        case 17: v = "float4(" + Times("s1.x", "s2.x", n1 & 1, n2 & 1) + " + " + Times("s1.y", "s2.y", n1 & 2, n2 & 2) + " + s3.x)"; break;
         case 18:
           o += b + "float4 v;\n" + b + "{ float cx = s2.y, cy = s2.x, cz = s1.x;\n";
           o += b + "  if (abs(cz) >= abs(cx) && abs(cz) >= abs(cy)) v = float4(-cy, cz < 0.0f ? -cx : cx, 2.0f * cz, cz < 0.0f ? 5.0f : 4.0f);\n";
@@ -388,7 +562,7 @@ class Gen {
           v = "float4(vk ? 1.0f : 0.0f)";
           break;
         }
-        case 28: v = "float4(1.0f, s1.y * s2.y, s1.z, s2.w)"; break;
+        case 28: v = "float4(1.0f, " + Times("s1.y", "s2.y", n1 & 2, n2 & 2) + ", s1.z, s2.w)"; break;
         case 29:
           o += b + "na0 = int(clamp(floor(s1.w + 0.5f), -256.0f, 255.0f));\n";
           v = "select(s2, s1, s1 >= s2)";
@@ -399,16 +573,35 @@ class Gen {
       if (a.vectorClamp()) o += b + "v = saturate(v);\n";
     }
     // ---- scalar: a = t3.w (W slot), b = t3.x (X slot)
+    bool sopen = false;
     if (scalarValid) {
+      const bool nA = n3 & 8, nB = n3 & 1, nps = open_[64] & 1;
+      sopen = ScalarOpen(sop, nA, nB, nps, OperandAbs(a, 3) && !a.negate(3));
+      const Value vA = OperandValue(a, 3, 3), vB = OperandValue(a, 3, 0), vps = value_[64][0];
+      if (sop == 50) svalue = vps;
+      if ((sop == 5 || sop == 6) && vA.id && vA.id == vB.id) svalue = vA;
+      if (sop == 0 || sop == 1) {
+        if (!a.negate(3)) svalue.Add(vA), svalue.Add(sop == 0 ? vB : Value{});
+        if (sop == 1) svalue.Add(vps);
+      }
+      if (sop == 2 && vA.id == vB.id) svalue.Add(vA.id);
+      if (!svalue.id && svalue.of[0]) svalue.id = ++lastId_, svalue.kind = Value::kSum;
+      if (((sop == 19 || sop == 22) && vA.id && !nA) || (sop == 40 && vA.id)) {
+        svalue = {++lastId_, sop == 40 ? Value::kRoot : Value::kInverse};
+        if (sop == 22) svalue.Add(vA);
+        else svalue.Add(vA.id);
+      }
+      if (sop == 2 && ((vA.Undoes(vB) && !nB) || (vB.Undoes(vA) && !nA))) sopen = false;
+      if (sop == 3 && ((vA.Undoes(vps) && !nps) || (vps.Undoes(vA) && !nA))) sopen = false;
       std::string s;
       const char* A = "t3.w";
       const char* B = "t3.x";
       switch (sop) {
         case 0: s = Fmt("%s + %s", A, B); break;
         case 1: s = Fmt("%s + ps", A); break;
-        case 2: s = Fmt("%s * %s", A, B); break;
-        case 3: s = Fmt("%s * ps", A); break;
-        case 4: s = Fmt("(ps == -FLT_MAX || !isfinite(ps) || !isfinite(%s) || %s <= 0.0f) ? -FLT_MAX : %s * ps", B, B, A); break;
+        case 2: s = Times(A, B, nA, nB); break;
+        case 3: s = Times(A, "ps", nA, nps); break;
+        case 4: s = Fmt("(ps == -FLT_MAX || !isfinite(ps) || !isfinite(%s) || %s <= 0.0f) ? -FLT_MAX : %s", B, B, Times(A, "ps", nA, false).c_str()); break;
         case 5: s = Fmt("%s >= %s ? %s : %s", A, B, A, B); break;
         case 6: s = Fmt("%s < %s ? %s : %s", A, B, A, B); break;
         case 7: s = Fmt("%s == 0.0f ? 1.0f : 0.0f", A); break;
@@ -418,7 +611,7 @@ class Gen {
         case 11: s = Fmt("%s - floor(%s)", A, A); break;
         case 12: s = Fmt("trunc(%s)", A); break;
         case 13: s = Fmt("floor(%s)", A); break;
-        case 14: s = Fmt("exp2(%s)", A); break;
+        case 14: s = Fmt("min(exp2(%s), FLT_MAX)", A); break;
         case 15: s = Fmt("%s == 1.0f ? 0.0f : max(log2(%s), -FLT_MAX)", A, A); break;
         case 16: s = Fmt("%s == 1.0f ? 0.0f : log2(%s)", A, A); break;
         case 17: s = Fmt("%s == 1.0f ? 1.0f : clamp(1.0f / %s, -FLT_MAX, FLT_MAX)", A, A); break;
@@ -465,7 +658,9 @@ class Gen {
           if (a.absConstants()) { cv = "abs(" + cv + ")"; tv = "abs(" + tv + ")"; }
           if (a.negate(3)) { cv = "-" + cv; tv = "-" + tv; }
           const char* op = sop <= 43 ? "*" : sop <= 45 ? "+" : "-";
-          s = cv + " " + op + " " + tv;
+          const bool nt = OpenTemp(t, false) >> (a.swizzle(3) & 3) & 1;  // (the constant isn't)
+          sopen = nt;
+          s = cv + " " + op + " " + (sop <= 43 ? Zeroed(tv, cv, nt) : tv);
           break;
         }
         case 48: s = Fmt("sin(%s)", A); break;
@@ -475,6 +670,7 @@ class Gen {
       }
       o += b + "float s = " + s + ";\n";
       if (a.scalarClamp()) o += b + "s = saturate(s);\n";
+      if (a.scalarClamp()) sopen = false, svalue = {};
     }
     // ---- writes
     if (a.isExport()) {
@@ -502,6 +698,21 @@ class Gen {
       }
     }
     if (scalarValid) o += b + "ps = s;\n";
+    const bool keep = !loops_ && !a.isPredicated();
+    if (!a.isExport()) {
+      if (vm && needVector) {
+        SetOpen(a.vectorDest(), a.vectorDestRel(), vm, vopen);
+        SetValue(a.vectorDest(), a.vectorDestRel(), vm, keep ? vvalue : nullptr);
+      }
+      if (sm && scalarValid) {
+        const Value v[4] = {svalue, svalue, svalue, svalue};
+        SetOpen(a.scalarDest(), a.scalarDestRel(), sm, sopen ? 15 : 0);
+        SetValue(a.scalarDest(), a.scalarDestRel(), sm, keep ? v : nullptr);
+      }
+    }
+    if (scalarValid) SetValue(64, false, 1, keep ? &svalue : nullptr);
+    if (scalarValid) open_[64] = (maybe_ || loops_) && open_[64] ? 1 : sopen;
+    maybe_ -= a.isPredicated();
     o += b + "p = np;\n" + b + "a0 = na0;\n";
     o += in + "}\n";
     if (a.isPredicated()) o += ind + "}\n";
@@ -597,13 +808,18 @@ class Gen {
 
   std::string WriteFetchResult(const FetchInstr& f, const std::string& b) {
     std::string o, dst = Temp(f.dstReg(), f.dstRegRel());
-    uint32_t swz = f.dstSwizzle();
+    uint32_t swz = f.dstSwizzle(), written = 0;
     for (int k = 0; k < 4; k++) {
       uint32_t sel = (swz >> (3 * k)) & 7;
       if (sel >= 6) continue;
       std::string val = sel < 4 ? Fmt("f.%c", kComp[sel]) : sel == 4 ? "0.0f" : "1.0f";
       o += b + Fmt("%s.%c = %s;\n", dst.c_str(), kComp[k], val.c_str());
+      written |= 1u << k;
     }
+    maybe_ += f.isPredicated();
+    SetOpen(f.dstReg(), f.dstRegRel(), written, 0);
+    SetValue(f.dstReg(), f.dstRegRel(), written, nullptr);
+    maybe_ -= f.isPredicated();
     return o;
   }
 
@@ -677,6 +893,8 @@ class Gen {
       cond = true;
     }
     if (cond) in += "  ";
+    maybe_ += cond;
+    const Values before = value_;
     for (uint32_t i = 0; i < c.count(); i++) {
       uint32_t slot = c.address() + i;
       if (slot * 3 + 2 >= s_.dwords.size()) break;
@@ -694,6 +912,8 @@ class Gen {
       }
     }
     if (cond) o += ind + "}\n";
+    maybe_ -= cond;
+    if (cond) Unsure(before);
     return o;
   }
 

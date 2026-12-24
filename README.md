@@ -38,6 +38,42 @@ Need for Speed Undercover as an `.iso`, with Title Update 3.
    Collector's Edition Upgrade.
 4. **Play.**
 
+## Mods
+
+The app supports these mods, all in **Settings → Game** and all off at first. What you turn on or off there is used from
+the next Play. Many of an overhaul's options can also be changed while you play, in the in-game menu under **Game**.
+
+### Overhauls
+
+Overhauls aren't in the app. Download them from their pages, and the app makes them fit this version of the game, on your
+device. They were made for the PC game; none of their programs are run.
+
+| Mod | What it changes | File | Free space to install | Kept |
+| --- | --- | --- | --- | --- |
+| [Director's Cut](https://nfsmods.xyz/mod/7696), by 5PKDrive | Lighting, handling, camera, police, rivals | `nfsucdirectorscutmod.zip` | about 50 MB | under 1 MB |
+| [Project Reformed](https://nfsmods.xyz/mod/1998), by LegSolo and the Reformed team | New cars, engine sounds, handling, lighting, skies, HUD, races, rivals | `Project R 8.0 (v1.2).rar` | about 750 MB | about 310 MB |
+| [Undercover Exposed](https://nfsmods.xyz/mod/4014), by needeka, dark55588 and the UCE Team | New cars, rivals, handling, nights with car lights, HUD, police, race barriers | `UCE 1.4.4.7z` | about 1.2 GB | about 1 GB |
+
+1. Load the game's ISO in the app first: an overhaul is made from the download and your copy of the game.
+2. Put the files, as they are, in **On My iPhone → Undercover → mods** in the Files app. Or let the app look in a folder of
+   yours (a `mods` folder in Downloads, say), or pick a file, whatever its name.
+3. The app installs what it finds. Turn one on in **Settings → Game**: you can have all of them installed, but only one on
+   at a time. Its parts and choices are under **Extra Options**.
+
+`RetexturedTriCity.rar` is optional and adds its city textures to Project Reformed; installing it takes about 2.2 GB of
+free space for a while. Undercover Exposed's Challenge Series needs the Challenge Series Expansion DLC. The overhauls'
+textures need an A17 Pro chip or newer.
+
+Not everything of the PC mods is there: what their PC plugins do is only in where it was made again for this version.
+
+### In the app
+
+- **MW Physics**, by gaycoderprincess: your car drives as in Need for Speed Most Wanted (2005), and rivals and the police
+  too if you like. It takes the place of an overhaul's handling. Cars it has no data for keep the game's own.
+- **HD UI**, by Gxbbykko: sharper menus, HUD, icons and fonts, with Xbox or PlayStation button icons. Needs an A17 Pro chip
+  or newer. Together with an overhaul, some of the pictures don't fit in the game's memory and stay the game's own.
+- **Music in Free Roam**: the races' songs while you drive around, with a card that names most of them.
+
 ## Building your own IPA
 
 The IPA is built on Windows, without a Mac, from your own copy of the game: see
@@ -46,7 +82,14 @@ The IPA is built on Windows, without a Mac, from your own copy of the game: see
 ## Credits
 
 Thanks to [XenonRecomp](https://github.com/hedge-dev/XenonRecomp), which recompiles the game's
-code, and to [FFmpeg](https://ffmpeg.org/), whose XMA decoder plays its audio.
+code, and to [FFmpeg](https://ffmpeg.org/), whose decoders play its audio and the mods'.
+
+MW Physics is [UndercoverMWPhysics](https://github.com/gaycoderprincess/UndercoverMWPhysics) by gaycoderprincess
+([its page](https://nfsmods.xyz/mod/7339)), built on Brawltendo's and dbalatoni13's work. Its code here, changed for this
+port, is under the Mozilla Public License 2.0: see [src/runtime/mw](src/runtime/mw/README.md).
+
+HD UI is the [Undercover HD User Interface Package](https://github.com/Gxbbykko/Undercover-HD-User-Interface-Package) by
+Gxbbykko. Project Reformed's city textures are from Retextured Tri-City.
 
 ## License
 

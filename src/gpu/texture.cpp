@@ -118,65 +118,14 @@ bool UntileVolume(const Memory& mem, const TextureFetch& f, const FormatInfo& fi
 }
 }  // namespace
 
-bool UntileTexture(const Memory& mem, const TextureFetch& f, std::vector<uint8_t>& out, uint32_t& bw, uint32_t& bh,
-                   uint32_t& bpb) {
-  FormatInfo fi = GetFormatInfo(f.format());
-  if (!fi.bytesPerBlock) return false;
-  bpb = fi.bytesPerBlock;
-  bw = (f.width() + fi.blockW - 1) / fi.blockW;
-  bh = (f.height() + fi.blockH - 1) / fi.blockH;
-  uint32_t pitchBlocks = (f.pitch() ? f.pitch() : f.width()) / fi.blockW;
-  if (pitchBlocks < bw) pitchBlocks = bw;
-  if (f.is3D()) return UntileVolume(mem, f, fi, out, bw, bh, pitchBlocks);
-  out.resize(size_t(bw) * bh * bpb);
-  uint32_t x = EndianXor(f.endian()), base = f.base();
-  const uint8_t* src = mem.Phys(0);
-  for (uint32_t by = 0; by < bh; by++) {
-    uint8_t* dst = &out[size_t(by) * bw * bpb];
-    if (!f.tiled() && x == 0) {
-      memcpy(dst, src + ((base + SurfaceBlockOffset(false, 0, by, pitchBlocks, bpb)) & 0x1FFFFFFFu), size_t(bw) * bpb);
-      continue;
-    }
-    for (uint32_t bx = 0; bx < bw; bx++) {
-      uint32_t a = base + SurfaceBlockOffset(f.tiled(), bx, by, pitchBlocks, bpb);
-      for (uint32_t i = 0; i < bpb; i++) dst[bx * bpb + i] = src[((a + i) ^ x) & 0x1FFFFFFFu];
-    }
-  }
-  return true;
-}
-
 namespace {
 
 uint32_t Log2Ceil(uint32_t v) { return v <= 1 ? 0 : 32 - uint32_t(__builtin_clz(v - 1)); }
 
-// Where one stored mip level is (storage level s >= 1, or 0 when the base is
-// small enough that the packed tail starts at level 0).
-struct MipStorage {
-  uint32_t pitchBlocks = 0, rowsBlocks = 0, rowBytes = 0, sliceBytes = 0;
-};
-MipStorage StorageOf(const TextureFetch& f, const FormatInfo& fi, uint32_t s) {
-  MipStorage m;
-  uint32_t tw = std::max((1u << Log2Ceil(f.width())) >> s, 1u), th = std::max((1u << Log2Ceil(f.height())) >> s, 1u);
-  m.pitchBlocks = ((tw + fi.blockW - 1) / fi.blockW + 31) & ~31u;
-  m.rowsBlocks = ((th + fi.blockH - 1) / fi.blockH + 31) & ~31u;
-  m.rowBytes = (m.pitchBlocks * fi.bytesPerBlock + 255) & ~255u;
-  uint32_t bytes = f.tiled() ? m.pitchBlocks * m.rowsBlocks * fi.bytesPerBlock : m.rowBytes * m.rowsBlocks;
-  m.sliceBytes = (bytes + 4095) & ~4095u;
-  return m;
-}
 // The first level stored in the packed tail (its short side 16 texels or less).
 uint32_t PackedLevel(const TextureFetch& f) {
   uint32_t s = Log2Ceil(std::min(f.width(), f.height()));
   return s > 4 ? s - 4 : 0;
-}
-uint32_t StorageLevel(const TextureFetch& f, uint32_t level) {
-  return f.packedMips() ? std::min(level, PackedLevel(f)) : level;
-}
-// Offset of a stored level from the mip address.
-uint32_t StorageOffset(const TextureFetch& f, const FormatInfo& fi, uint32_t storage) {
-  uint32_t off = 0;
-  for (uint32_t s = 1; s < storage; s++) off += StorageOf(f, fi, s).sliceBytes;
-  return off;
 }
 // A packed level's position in its tile, in texels (Xenia GetPackedMipOffset, 2D).
 void PackedOffset(const TextureFetch& f, uint32_t level, uint32_t& x, uint32_t& y) {
@@ -194,7 +143,72 @@ void PackedOffset(const TextureFetch& f, uint32_t level, uint32_t& x, uint32_t& 
     y = (1u << (lh - base)) >> (sub - 2);
   }
 }
+// The same for the first level, in blocks: a texture whose short side is 16 texels or less is all
+// packed tail, so it doesn't start at its tile's corner either.
+void BaseOffset(const TextureFetch& f, const FormatInfo& fi, uint32_t& x, uint32_t& y) {
+  x = y = 0;
+  if (f.is3D()) return;
+  PackedOffset(f, 0, x, y);
+  x /= fi.blockW;
+  y /= fi.blockH;
+}
 
+}  // namespace
+
+bool UntileTexture(const Memory& mem, const TextureFetch& f, std::vector<uint8_t>& out, uint32_t& bw, uint32_t& bh,
+                   uint32_t& bpb) {
+  FormatInfo fi = GetFormatInfo(f.format());
+  if (!fi.bytesPerBlock) return false;
+  bpb = fi.bytesPerBlock;
+  bw = (f.width() + fi.blockW - 1) / fi.blockW;
+  bh = (f.height() + fi.blockH - 1) / fi.blockH;
+  uint32_t pitchBlocks = (f.pitch() ? f.pitch() : f.width()) / fi.blockW;
+  if (pitchBlocks < bw) pitchBlocks = bw;
+  if (f.is3D()) return UntileVolume(mem, f, fi, out, bw, bh, pitchBlocks);
+  out.resize(size_t(bw) * bh * bpb);
+  uint32_t x = EndianXor(f.endian()), base = f.base(), ox, oy;
+  BaseOffset(f, fi, ox, oy);
+  const uint8_t* src = mem.Phys(0);
+  for (uint32_t by = 0; by < bh; by++) {
+    uint8_t* dst = &out[size_t(by) * bw * bpb];
+    if (!f.tiled() && x == 0) {
+      memcpy(dst, src + ((base + SurfaceBlockOffset(false, ox, by + oy, pitchBlocks, bpb)) & 0x1FFFFFFFu), size_t(bw) * bpb);
+      continue;
+    }
+    for (uint32_t bx = 0; bx < bw; bx++) {
+      uint32_t a = base + SurfaceBlockOffset(f.tiled(), bx + ox, by + oy, pitchBlocks, bpb);
+      for (uint32_t i = 0; i < bpb; i++) dst[bx * bpb + i] = src[((a + i) ^ x) & 0x1FFFFFFFu];
+    }
+  }
+  return true;
+}
+
+namespace {
+
+// Where one stored mip level is (storage level s >= 1, or 0 when the base is
+// small enough that the packed tail starts at level 0).
+struct MipStorage {
+  uint32_t pitchBlocks = 0, rowsBlocks = 0, rowBytes = 0, sliceBytes = 0;
+};
+MipStorage StorageOf(const TextureFetch& f, const FormatInfo& fi, uint32_t s) {
+  MipStorage m;
+  uint32_t tw = std::max((1u << Log2Ceil(f.width())) >> s, 1u), th = std::max((1u << Log2Ceil(f.height())) >> s, 1u);
+  m.pitchBlocks = ((tw + fi.blockW - 1) / fi.blockW + 31) & ~31u;
+  m.rowsBlocks = ((th + fi.blockH - 1) / fi.blockH + 31) & ~31u;
+  m.rowBytes = (m.pitchBlocks * fi.bytesPerBlock + 255) & ~255u;
+  uint32_t bytes = f.tiled() ? m.pitchBlocks * m.rowsBlocks * fi.bytesPerBlock : m.rowBytes * m.rowsBlocks;
+  m.sliceBytes = (bytes + 4095) & ~4095u;
+  return m;
+}
+uint32_t StorageLevel(const TextureFetch& f, uint32_t level) {
+  return f.packedMips() ? std::min(level, PackedLevel(f)) : level;
+}
+// Offset of a stored level from the mip address.
+uint32_t StorageOffset(const TextureFetch& f, const FormatInfo& fi, uint32_t storage) {
+  uint32_t off = 0;
+  for (uint32_t s = 1; s < storage; s++) off += StorageOf(f, fi, s).sliceBytes;
+  return off;
+}
 }  // namespace
 
 uint32_t TextureMipLevels(const TextureFetch& f) {
@@ -256,6 +270,9 @@ uint32_t TextureSpanBytes(const TextureFetch& f) {
     return f.tiled() ? ((pitchBlocks + 31) & ~31u) * rowsA * ((f.depth() + 3) & ~3u) * fi.bytesPerBlock
                      : ((((pitchBlocks * fi.bytesPerBlock + 255) & ~255u) * rowsA + 4095) & ~4095u) * f.depth();
   }
+  uint32_t ox, oy;
+  BaseOffset(f, fi, ox, oy);  // (a tile has room for it; rows don't)
+  rows += oy;
   return f.tiled() ? ((pitchBlocks + 31) & ~31u) * ((rows + 31) & ~31u) * fi.bytesPerBlock
                    : ((pitchBlocks * fi.bytesPerBlock + 255) & ~255u) * rows;
 }
@@ -288,7 +305,8 @@ bool DecodeTexture(const Memory& mem, const TextureFetch& f, DecodedTexture& out
   uint32_t pitchBlocks = (f.pitch() ? f.pitch() : w) / fi.blockW;
   if (!pitchBlocks) pitchBlocks = 1;
   uint32_t bw = (w + fi.blockW - 1) / fi.blockW, bh = (h + fi.blockH - 1) / fi.blockH;
-  uint32_t x = EndianXor(f.endian()), base = f.base();
+  uint32_t x = EndianXor(f.endian()), base = f.base(), ox, oy;
+  BaseOffset(f, fi, ox, oy);
   uint32_t s[4] = {f.sign(0), f.sign(1), f.sign(2), f.sign(3)};
   uint8_t blk[16];
   // 3D: tiled volumes go in slice groups of 4; linear ones a 4 KB-aligned slice apart.
@@ -299,7 +317,7 @@ bool DecodeTexture(const Memory& mem, const TextureFetch& f, DecodedTexture& out
   const size_t sliceOff = size_t(z) * w * h * 4;
   for (uint32_t by = 0; by < bh; by++) {
     for (uint32_t bx = 0; bx < bw; bx++) {
-      uint32_t addr = base + (!f.is3D() ? SurfaceBlockOffset(f.tiled(), bx, by, pitchBlocks, fi.bytesPerBlock)
+      uint32_t addr = base + (!f.is3D() ? SurfaceBlockOffset(f.tiled(), bx + ox, by + oy, pitchBlocks, fi.bytesPerBlock)
                               : f.tiled() ? Tiled3D(int32_t(bx), int32_t(by), int32_t(z), pitchA, heightA, bpbLog2)
                                           : z * sliceBytes + SurfaceBlockOffset(false, bx, by, pitchBlocks, fi.bytesPerBlock));
       for (uint32_t i = 0; i < fi.bytesPerBlock; i++) blk[i] = *mem.Phys((addr + i) ^ x);

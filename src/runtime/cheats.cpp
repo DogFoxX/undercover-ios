@@ -132,6 +132,7 @@ void rt::SetCheats(const CheatChoice& c) {
   LogOn(g_on);
 }
 void rt::ChangeCheats(const CheatChoice& c) { SetCheats(c); }
+bool rt::InfiniteNitrous() { return g_on.infiniteNitrous; }
 void rt::SetCashOnce(int32_t cash) { g_setCash = std::min(cash, kFullCash); }
 bool rt::CashWasSet() { return g_cashWasSet.exchange(false); }
 void rt::CheatsStart() { g_player = 0; }

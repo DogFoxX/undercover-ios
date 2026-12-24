@@ -144,9 +144,12 @@ struct MetalPresentStats {
   uint64_t clearsLoaded = 0, clearsDrawn = 0, clearPasses = 0;
   // Draws without depth that went on in a pass with a depth target; depth
   // targets not stored, as a clear replaces them unread (edram_targets.h).
-  uint64_t depthKept = 0, depthUnstored = 0;
+  uint64_t depthKept = 0, depthUnstored = 0, colorKept = 0;
   uint64_t presentBesideUs = 0;  // of presentUs, while the frame's own work still ran
   uint64_t texUploads = 0, texUploadBytes = 0, presentUs = 0;
+  uint64_t shadowsInPlace = 0, shadowBreaks = 0, shadowCopies = 0;  // shadow maps drawn where the game copies them to; times that was given up; copies for a linear filter
+  // World geometry in the shadow maps (shadow_cull.h): draws, those left out whole, indices, those drawn, draws not judged.
+  uint64_t worldDraws = 0, worldLeftOut = 0, worldIndices = 0, worldDrawn = 0, worldUnjudged = 0;
   uint64_t racePasses = 0;  // of passes, those of the 3D view (1280 across, with depth)
   uint64_t colourUnstored = 0;  // of resolvedInPass, the 4x image not stored (the copy clears it)
   uint64_t resolvedInPass = 0, inPassUnused = 0;  // of 4x resolves, averaged as their pass ended (not copied); averaged for a copy that didn't come
@@ -210,6 +213,8 @@ struct MetalOptions {
   bool extendMipmaps = false;
   // Display tab: Frame Buffer, Triple buffering, Hold frames when late (frame_pacer.h).
   bool frameBuffer = false, tripleBuffer = false, holdLate = false;
+  // Project Reformed's ReShade Preset (looks.h): its name ("": none), and the file with its colour table (looks.lut).
+  std::string look, lookTable;
 };
 // The display's latest refresh time (CACurrentMediaTime) and the time between
 // refreshes, for lining frames up with them (from the display link).
@@ -224,6 +229,7 @@ void SetLivePacing(bool frameBuffer, bool tripleBuffer, bool holdLate);
 void SetLiveUpscaling(bool metalFx, float resolutionScale);
 void SetLiveShadowScale(float scale);  // MetalOptions::shadowScale, reflectionScale
 void SetLiveReflectionScale(float scale);
+void SetLiveLook(const std::string& look, const std::string& lookTable);  // MetalOptions::look, lookTable
 Renderer* CreateMetalRenderer(const Memory& mem, void* metalLayer, const MetalOptions& options = {});
 MetalPresentStats GetMetalStats();
 

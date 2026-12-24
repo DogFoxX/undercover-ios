@@ -12,6 +12,8 @@
 
 #import "Audio.h"
 #import "Gyro.h"
+#import "ModOptions.h"
+#import "Mods.h"
 #import "PadNav.h"
 #import "Remap.h"
 #import "Shared.h"
@@ -37,8 +39,13 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 }
 #include "../runtime/aspect.h"
 #include "../runtime/boot.h"
+#include "../runtime/colour_tables.h"
 #include "../runtime/files.h"
 #include "../runtime/free_music.h"
+#include "../runtime/car_lights.h"
+#include "../runtime/hd_textures.h"
+#include "../runtime/mods.h"
+#include "../runtime/mw_physics.h"
 #include "../runtime/game_speed.h"
 #include "../runtime/gpu.h"
 #include "../runtime/gyro.h"
@@ -74,6 +81,104 @@ static void ReadCheatSwitches(PSSettings* st, rt::CheatChoice& cheats) {
 
 // Shadow Quality as the renderer's scale ("Off" draws nothing into the maps: they stay at the game's size).
 static float ShadowScale(PSSettings* st) { return st.shadowQuality > 0 ? float(st.shadowQuality) / 100.f : 1.f; }
+// One of an overhaul's choices as the runtime names it, after `group`; "" for the first, which is what the mod has anyway.
+static std::string PickedPart(PSSettings* st, NSString* name, const char* group) {
+  NSString* v = [st modOption:name];
+  return !v || [v isEqualToString:PSSettings.modOptionValues[name].firstObject] ? std::string() : group + PSStd(v);
+}
+
+// The overhaul that is on, as the runtime takes it.
+struct ModSetup {
+  rt::ModChoice choice;
+  rt::TexturePacks packs;
+  std::vector<std::string> files, without;  // (only as the game starts, as the next three)
+  std::string barriers;  // the World Map Patch's, "" without it
+  bool lights = false, cycle = false;  // Undercover Exposed's
+  std::string colourTables;
+  bool betaHud = false;
+  std::string data;
+  bool visuals = false;  // its colour tables are on
+  std::string look, lookTable;  // a ReShade preset
+};
+
+// booted: as it was when the game started, for a change while it runs: what only comes then stays (rt::ChangeMods).
+static ModSetup ReadMods(PSSettings* st, const ModSetup* booted) {
+  ModSetup m;
+  rt::ModChoice& mods = m.choice;
+  rt::TexturePacks& packs = m.packs;
+  auto on = [&](NSString* name) { return bool([st modOptionOn:name]); };
+  auto picked = [&](NSString* name) { return PickedPart(st, name, ""); };
+  PSMod built = PSModDirectorsCut;
+  const BOOL any = PSOverhaulOn(&built);
+  const BOOL reformed = any && built == PSModReformed, exposed = any && built == PSModExposed;
+  if (exposed) {  // (all of its parts: what is off isn't in its table)
+    mods.overhaul = rt::Overhaul::Exposed;
+    mods.lighting = mods.handling = mods.camera = mods.police = mods.rivals = mods.sounds = true;
+  } else if (any && !reformed) {
+    mods.overhaul = rt::Overhaul::DirectorsCut;
+    mods.lighting = on(@"directorsCutLighting"), mods.handling = on(@"directorsCutHandling");
+    mods.camera = on(@"directorsCutCamera"), mods.police = on(@"directorsCutPolice");
+    mods.rivals = on(@"directorsCutRivals"), mods.rivalSpeed = on(@"directorsCutRivalSpeed");
+    mods.sounds = on(@"directorsCutSounds");
+  } else if (reformed) {
+    mods.overhaul = rt::Overhaul::Reformed;
+    mods.lighting = on(@"reformedLighting"), mods.handling = on(@"reformedHandling");
+    mods.camera = on(@"reformedCamera"), mods.police = on(@"reformedPolice");
+    mods.rivals = booted ? booted->choice.rivals : on(@"reformedRivals");  // (its options go with what the game has)
+    auto choice = [&](NSString* name, const char* group) { return PickedPart(st, name, group); };
+    mods.handlingMode = choice(@"reformedHandlingMode", "handling."), mods.difficulty = choice(@"reformedDifficulty", "diff.");
+    mods.look = choice(@"reformedLook", "look."), mods.view = choice(@"reformedView", "cam.");
+    mods.closeFov = choice(@"reformedCloseFov", "close."), mods.farFov = choice(@"reformedFarFov", "far.");
+    mods.nitrous = choice(@"reformedNitrous", "nos."), mods.route = choice(@"reformedRoute", "route.");
+    mods.copDesign = choice(@"reformedCops", "cops.");
+    // Its installer's extras: what is on by default there is left out by one of these, what is off is put in.
+    auto extra = [&](bool wanted, const char* name) { if (wanted) mods.extras.push_back(std::string("x.") + name); };
+    const std::string look = PickedPart(st, @"reformedLook", "");
+    const bool beta = mods.lighting && (look == "xenia" || look == "x360");
+    extra(on(@"reformedCollisions"), "collisions"), extra(on(@"reformedPlayerDamage"), "damage");
+    extra(!on(@"reformedCrashDamage"), "plaindamage"), extra(!on(@"reformedPatrols"), "nopatrol");
+    extra(on(@"reformedCopRewards"), "coprewards"), extra(mods.rivals && !on(@"reformedPinkSlips"), "nopink");
+    extra(mods.rivals && on(@"reformedRivalDamage"), "aidamage"), extra(mods.rivals && on(@"reformedTransporter"), "transporter");
+    extra(mods.camera && !on(@"reformedShake"), "noshake"), extra(mods.camera && !on(@"reformedGearCamera"), "nogearcam");
+    extra(mods.lighting && !on(@"reformedPauseLook"), "nopause"), extra(!on(@"reformedWhine"), "nowhine");
+    extra(beta && on(@"reformedPortCity"), "portcity"), extra(beta && on(@"reformedFinishSmoke"), "finishsmoke");
+    mods.cars = on(@"reformedCars"), mods.engineSounds = on(@"reformedSounds");
+  }
+  auto file = [](BOOL wanted, NSString* name) -> std::string { return PSStd(wanted ? [PSSettings modFile:name] : nil); };
+  auto mine = [&](const std::string& name) { return PSStd(PSBuiltModFile(built, PSNS(name))); };  // the overhaul's
+  const BOOL hd = PSSettings.hdSupported;
+  if (any) m.data = mine("mods.dat");
+  if (reformed) {
+    const BOOL textures = hd && on(@"reformedTextures");
+    std::string hud = picked(@"reformedHud");
+    m.betaHud = booted ? booted->betaHud : textures && hud == "beta" && !mine("hud_beta_screen.pak").empty();
+    if (!booted) m.files = rt::ReformedFiles(mods, m.betaHud, mine);
+    else if (hud == "beta" && !booted->betaHud) hud.clear();
+    rt::AddReformedPacks(packs, textures, on(@"reformedLighting"), picked(@"reformedLook"), hud, picked(@"reformedCops"), mine);
+    if (booted && booted->betaHud) packs.hud = booted->packs.hud;  // (its screen is another one)
+    if (textures && on(@"reformedCity")) packs.city = PSStd(PSBuiltModFile(PSModTriCity, @"city.pak"));
+    m.look = picked(@"reformedReshade"), m.lookTable = mine("looks.lut");
+  } else if (exposed) {
+    if (booted) {
+      m.barriers = booted->barriers;
+    } else {
+      rt::ExposedParts parts;
+      parts.cars = on(@"exposedCars"), parts.world = on(@"exposedWorld"), parts.barriers = PSStd([st modOption:@"exposedBarriers"]);
+      const rt::ExposedFileList list = rt::ExposedFiles(mods, parts, mine);
+      m.files = list.packs, m.without = list.without;
+      if (list.world) m.barriers = parts.barriers;
+    }
+    m.visuals = on(@"exposedVisuals") && ![[st modOption:@"exposedTime"] isEqualToString:@"vanilla"];
+    m.colourTables = mine("uce.lut");
+    rt::AddExposedPacks(packs, hd && on(@"exposedTextures"), m.visuals, picked(@"exposedHud"), PSStd([st modOption:@"exposedPlate"]), m.barriers, mine);
+    m.lights = on(@"exposedLights"), m.cycle = m.visuals && [[st modOption:@"exposedTime"] isEqualToString:@"cycle"];
+  }
+  NSString* buttons = [st modOption:@"hdUiButtons"];
+  packs.buttons = file(hd && st.hdUi, [buttons isEqualToString:@"playstation"] ? @"buttons_ps.pak" : @"buttons_xbox.pak");
+  packs.hdUi = file(hd && st.hdUi, @"hdui.pak");
+  return m;
+}
+
 static gpu::AntiAliasing RendererAA(NSString* mode) {
   using AA = gpu::AntiAliasing;
   if ([mode isEqualToString:@"bilinear"]) return AA::kBilinear;
@@ -1140,6 +1245,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   UIView* _gearBox;
   UIView* _dismiss;              // catches taps outside the panel while it is open
   UIView* _panel;
+  CGPoint _modOffset;            // the overhaul's page, scrolled, before one of its choices was opened
   UIScrollView* _scroll;         // the options (scrolls when the panel is at its height limit)
   UIStackView* _rows;
   UIColor* _titleColor;          // row: title colour (nil: white)
@@ -1429,6 +1535,79 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   [_rows addArrangedSubview:v];
 }
 
+// Which of a choice's values can't be picked while the game runs: the Beta HUD has a screen of its own, loaded as the game
+// starts. With it on there is nothing else to pick.
+static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualToString:@"reformedHud"] && [value isEqualToString:@"beta"]; }
+
+// The overhaul's Extra Options, as in the launcher (ModOptions.h), but for those that can't change while the game runs.
+- (void)modPage {
+  PSMod mod = PSModDirectorsCut;
+  if (!PSOverhaulOn(&mod)) return;
+  PSSettings* st = PSSettings.shared;
+  __weak PSGameMenu* weak = self;
+  void (^apply)(NSString*) = _apply;
+  [self row:PSModName(mod) detail:nil checked:NO checkSlot:NO chevron:@"chevron.left" enabled:YES bold:YES action:^{ [weak go:@"game"]; }];
+  BOOL left = NO;  // (a row that isn't here: nor is a note under it)
+  for (PSModRow* r in PSModRows(mod)) {
+    if (r.kind != PSModRowNote) left = r.atPlay || r.kind == PSModRowGet || r.kind == PSModRowRemove || OnlyAtPlay(r.name, [st modOption:r.name]);
+    if (left) continue;
+    if (r.kind == PSModRowSwitch) {
+      [self row:r.title detail:nil checked:[st modOptionOn:r.name] && r.enabled checkSlot:YES chevron:nil enabled:r.enabled bold:NO action:^{
+        [st setModOption:r.name to:[st modOptionOn:r.name] ? @"off" : @"on"];
+        [st save];
+        apply(@"mods");
+        [weak build];
+      }];
+    } else if (r.kind == PSModRowChoice) {
+      const NSUInteger now = [PSSettings.modOptionValues[r.name] indexOfObject:[st modOption:r.name]];
+      [self row:r.title detail:now < r.names.count ? r.names[now] : nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:r.enabled
+           bold:NO action:^{
+             PSGameMenu* me = weak;
+             if (!me) return;
+             me->_modOffset = me->_scroll.contentOffset;
+             [me go:[@"mod:" stringByAppendingString:r.name]];
+           }];
+    }
+    if (r.help) [self wrappedNote:r.help];
+  }
+}
+
+- (void)modChoicePage:(NSString*)name {
+  PSMod mod = PSModDirectorsCut;
+  if (!PSOverhaulOn(&mod)) return;
+  PSSettings* st = PSSettings.shared;
+  __weak PSGameMenu* weak = self;
+  void (^apply)(NSString*) = _apply;
+  for (PSModRow* r in PSModRows(mod)) {
+    if (r.kind != PSModRowChoice || ![r.name isEqualToString:name]) continue;
+    [self row:r.title detail:nil checked:NO checkSlot:NO chevron:@"chevron.left" enabled:YES bold:YES action:^{
+      PSGameMenu* me = weak;
+      if (!me) return;
+      [me go:@"mod"];
+      [me->_scroll setContentOffset:me->_modOffset animated:NO];  // (a long page: back to the row)
+    }];
+    NSArray<NSString*>* values = PSSettings.modOptionValues[name];
+    for (NSUInteger i = 0; i < values.count && i < r.names.count; i++) {
+      if (OnlyAtPlay(name, values[i])) continue;
+      [self row:r.names[i] detail:nil checked:[[st modOption:name] isEqualToString:values[i]] checkSlot:YES chevron:nil enabled:YES bold:NO
+          action:^{
+            [st setModOption:name to:values[i]];
+            [st save];
+            apply(@"mods");
+            [weak build];
+          }];
+    }
+    return;
+  }
+}
+
+// (the page isn't made wider for it)
+- (void)wrappedNote:(NSString*)text {
+  [self note:text];
+  for (UIView* v in _rows.arrangedSubviews.lastObject.subviews)
+    [v setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 100 forAxis:UILayoutConstraintAxisHorizontal];
+}
+
 - (void)refreshIfOpen {
   if (_panel) [self build];
 }
@@ -1455,6 +1634,9 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     // (Every row keeps the check slot, ticked or not, so the titles line up.)
     [self row:@"Graphics" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
         action:^{ [weak go:@"graphics"]; }];
+    [self divider];
+    [self row:@"Game" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"game"]; }];
     [self divider];
     [self row:@"Upscaling" detail:st.upscales ? [PSSettings upscalingTargetName:st.upscalingTarget] : @"Off"
         checked:NO checkSlot:YES chevron:@"chevron.right" enabled:PSSettings.upscalingSupported bold:NO
@@ -1502,6 +1684,32 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
       apply(@"motionBlur");
       [weak build];
     }];
+  } else if ([_page isEqualToString:@"game"]) {  // (of the launcher's Game tab)
+    back(@"Game", nil);
+    if (PSMod mod; PSOverhaulOn(&mod))
+      [self row:PSModName(mod) detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+          action:^{ [weak go:@"mod"]; }];
+    [self row:@"Music in Free Roam" detail:st.freeRoamMusic ? @"On" : @"Off" checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES
+         bold:NO action:^{ [weak go:@"music"]; }];
+  } else if ([_page isEqualToString:@"music"]) {
+    back(@"Music in Free Roam", @"game");
+    [self row:@"Enable" detail:nil checked:st.freeRoamMusic checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
+      st.freeRoamMusic = !st.freeRoamMusic;
+      [st save];
+      apply(@"music");
+      [weak build];
+    }];
+    [self row:@"Show Music Card" detail:nil checked:st.freeRoamMusic && st.musicCard checkSlot:YES chevron:nil enabled:st.freeRoamMusic
+         bold:NO action:^{
+           st.musicCard = !st.musicCard;
+           [st save];
+           apply(@"music");
+           [weak build];
+         }];
+  } else if ([_page isEqualToString:@"mod"]) {
+    [self modPage];
+  } else if ([_page hasPrefix:@"mod:"]) {
+    [self modChoicePage:[_page substringFromIndex:4]];
   } else if ([_page isEqualToString:@"reflections"]) {
     back(@"Reflections", @"graphics");
     for (const auto& q : kReflectionSizes)
@@ -1950,6 +2158,9 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
 
 @implementation PSGame {
   NSString* _isoPath;
+  ModSetup _mods;                   // the overhaul as the game started
+  dispatch_queue_t _modQueue;       // changes of its options, one after another
+  std::atomic<uint32_t> _modSerial;
   NSUInteger _dlc;
   UILabel* _status;
   PSMetalView* _metal;
@@ -1959,6 +2170,8 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   BOOL _matchedRefresh;  // Match Screen Refresh Rate applies (30 or 48 fps)
   int _matchStep;        // at 48 fps: 0 watching whether 48 Hz is given, 1 told (even or not), and watched no more
   int _matchTicks, _matchUnevenWindows;
+  int _askedHz;          // the rate last asked of iOS for the screen (0: none yet)
+  int _askWay, _askSerial;  // how 48 Hz was asked for (askFor48), and which time
   CFTimeInterval _matchStart;
   uint64_t _matchEven, _matchUneven;
   PSPerfOverlay* _overlay;
@@ -2514,6 +2727,10 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     metal.frameBuffer = settings.frameBuffer;
     metal.tripleBuffer = settings.frameBuffer && settings.tripleBuffer;
     metal.holdLate = settings.holdLateFrames;
+    {
+      const ModSetup m = ReadMods(settings, nullptr);
+      metal.look = m.look, metal.lookTable = m.lookTable;
+    }
     NSString* shipped = [NSBundle.mainBundle pathForResource:@"pipelines" ofType:@"bin"];
     gpu::PrebuildMetalPipelines(PSStd(pipeDir), shipped ? PSStd(shipped) : std::string(), metal.aa, [weakSelf](uint32_t done, uint32_t total, bool loading) {
       PSGame* me = weakSelf;
@@ -2533,7 +2750,18 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     rt::SetMotionBlur(st.motionBlur);
     rt::SetMovieSkips(st.skipStartupVideos, st.skipCareerVideos);
     rt::SetSkipStartScreen(st.skipStartScreen);
-    rt::SetFreeRoamMusic(st.freeRoamMusic);
+    rt::SetFreeRoamMusic(st.freeRoamMusic, st.musicCard);
+    {  // Mods
+      if ([st.usedOverhaul isEqualToString:@"exposed"]) PSApplyExposedOptions(iso, NO);
+      const ModSetup m = self->_mods = ReadMods(st, nullptr);
+      rt::SetModFiles(m.files, m.without);
+      rt::SetMods(m.choice, m.data);
+      rt::SetColourTables(m.colourTables, m.visuals);
+      rt::SetMwPhysics(st.mwPhysics, [st modOptionOn:@"mwRivals"], [st modOptionOn:@"mwPolice"], [st modOptionOn:@"mwRevLimiter"]);
+      rt::SetHdTextures(m.packs, m.choice.overhaul != rt::Overhaul::Off);
+      rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle), rt::CarLightsReset();
+      rt::SetKitHeights(m.choice.overhaul == rt::Overhaul::Exposed);
+    }
     PSApplyDriveBinds();  // Remapped driving controls (Controls tab, "Remap Controls")
     {  // Cheats
       rt::CheatChoice cheats;
@@ -2661,12 +2889,51 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   // (0.1.2). Whether 48 Hz is given is watched and logged (judgeMatch).
   _matchedRefresh = PSSettings.shared.matchRefresh && PSSettings.screenIs120Hz && (fps == 30 || fps == 48);
   _matchStart = 0;
+  const int askedHz = _askedHz;
+  _askedHz = _matchedRefresh ? int(fps) : -int(fps);  // (below 0: not matched)
+  if (_askedHz == 48) {
+    // Asked for first thing, 48 Hz is given; at 60 when the heat cap came it wasn't, both times (0.1.1, 0.1.1-1).
+    if (askedHz != 48) [self askFor48:askedHz ? 1 : 0];
+    return;
+  }
+  _askSerial++;
   if (_matchedRefresh && fps == 30) _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
-  else if (_matchedRefresh) _link.preferredFrameRateRange = CAFrameRateRangeMake(48, 48, 48);
   else if (fps == 48 || fps == 120) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
   else if (fps == 60) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
   else if (fps == 80) _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 80, 80);  // (no other rate shows it evenly; 0.1.1 was given it)
   else _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+}
+
+// Asks for 48 Hz: 0 as it is, 1 after a second at 120 (ProStreet's screen went from 120 to 48), 2 with a new
+// display link, 3 after a second at 30. judgeMatch goes on to the next way when one isn't given.
+- (void)askFor48:(int)way {
+  static const char* const kWays[] = {"as it is", "after 1 s at 120 Hz", "with a new display link", "after 1 s at 30 Hz"};
+  _askWay = way;
+  const int serial = ++_askSerial;
+  _matchStep = _matchUnevenWindows = 0;
+  _matchStart = 0;
+  PS_LOG("perf", "screen rate: asking for 48 Hz, %s", kWays[way]);
+  const CAFrameRateRange want = CAFrameRateRangeMake(48, 48, 48);
+  if (way == 2) {
+    [_link invalidate];
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    _link.preferredFrameRateRange = want;
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    return;
+  }
+  if (way == 0) {
+    _link.preferredFrameRateRange = want;
+    return;
+  }
+  _link.preferredFrameRateRange = way == 1 ? CAFrameRateRangeMake(120, 120, 120) : CAFrameRateRangeMake(30, 30, 30);
+  __weak PSGame* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    PSGame* me = weakSelf;
+    if (!me || me->_quitting || !me->_link || me->_askSerial != serial) return;  // (another rate since)
+    me->_link.preferredFrameRateRange = want;
+    me->_matchUnevenWindows = 0;
+    me->_matchStart = 0;
+  });
 }
 
 // Match Screen Refresh Rate at 48 fps, and 80 fps: whether the frames come evenly, in
@@ -2694,6 +2961,12 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   PS_LOG("perf", "screen rate: asked for %u Hz, the display link ran at %.0f Hz and %.0f%% of frames were even%s", fps, hz,
          100.0 * e / (e + u), isEven ? "" : ": iOS doesn't give that here");
   _matchStep = 1;
+  if (!isEven && fps == 48 && _askWay < 3) {  // (after this call: the link it came from may go)
+    const int serial = _askSerial, way = _askWay + 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!self->_quitting && self->_link && self->_askSerial == serial) [self askFor48:way];
+    });
+  }
 }
 
 // The in-game menu changed a setting: it takes effect from the next frame.
@@ -2748,7 +3021,28 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
     rt::CheatChoice cheats;
     ReadCheatSwitches(st, cheats);
     rt::ChangeCheats(cheats);
+  } else if ([what isEqualToString:@"music"]) {
+    rt::SetFreeRoamMusic(st.freeRoamMusic, st.musicCard);
+  } else if ([what isEqualToString:@"mods"]) {
+    [self changeMods];
   }
+}
+
+// Another choice of the overhaul's options. Undercover Exposed's are made anew first, from its files.
+- (void)changeMods {
+  if (!_modQueue) _modQueue = dispatch_queue_create("mods", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  const uint32_t serial = ++_modSerial;
+  __weak PSGame* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), _modQueue, ^{
+    PSGame* me = weakSelf;
+    if (!me || me->_quitting || me->_modSerial != serial) return;  // (tapped again since)
+    if (me->_mods.choice.overhaul == rt::Overhaul::Exposed) PSApplyExposedOptions(me->_isoPath, YES);
+    const ModSetup m = ReadMods(PSSettings.shared, &me->_mods);
+    if (me->_quitting) return;
+    gpu::SetLiveLook(m.look, m.lookTable);
+    rt::ChangeMods(m.choice, m.data, m.packs, m.visuals);
+    rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle);
+  });
 }
 
 // Remap Controls from the in-game menu: the launcher's own sheet. A car that is driven goes to the
@@ -3007,7 +3301,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   if (frames) {  // what each frame took on the GPU thread, to see what grows when the frame rate drops
     const gpu::MetalPresentStats& p = _perfWork;
     double n = double(frames);
-    PS_LOG("perf", "gpu work a frame: %.0f draws (%.0f indexed; %.1f index buffers converted, %.0f KiB), %.1f passes (%.1f of the 3D view), %.1f resolves (%.1f handed over and %.1f done in their pass, not copied, %.1f of them with the 4x image not stored; %.1f done in a pass unused), clears %.1f on load %.1f drawn %.1f in a pass of their own, depth kept for %.1f draws and %.1f not stored, %.1f command buffers (%.1f syncs: "
+    PS_LOG("perf", "gpu work a frame: %.0f draws (%.0f indexed; %.1f index buffers converted, %.0f KiB), %.1f passes (%.1f of the 3D view), %.1f resolves (%.1f handed over and %.1f done in their pass, not copied, %.1f of them with the 4x image not stored; %.1f done in a pass unused), clears %.1f on load %.1f drawn %.1f in a pass of their own, depth kept for %.1f draws and %.1f not stored, colour kept for %.1f draws, %.1f command buffers (%.1f syncs: "
            "%.1f texture, %.2f upload arena), %.1f fences without a wait (%.1f held to their pass's end), %.1f texture uploads (%.0f KiB); present %.2f ms (%.2f beside the frame's own work); "
            "GPU clock probe %.3f ms (%llu); %.0f constant uploads (%.0f KiB), texture slots %.0f cached / %.0f looked up, "
            "%.0f binds skipped, %.0f already-bound cache hits/frame; %.2f crop blits avoided/frame; "
@@ -3017,7 +3311,7 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
            (st.indexBytes - p.indexBytes) / n / 1024.0, (st.passes - p.passes) / n, (st.racePasses - p.racePasses) / n, (st.resolves - p.resolves) / n,
            (st.handedOver - p.handedOver) / n, (st.resolvedInPass - p.resolvedInPass) / n, (st.colourUnstored - p.colourUnstored) / n, (st.inPassUnused - p.inPassUnused) / n,
            (st.clearsLoaded - p.clearsLoaded) / n, (st.clearsDrawn - p.clearsDrawn) / n, (st.clearPasses - p.clearPasses) / n,
-           (st.depthKept - p.depthKept) / n, (st.depthUnstored - p.depthUnstored) / n,
+           (st.depthKept - p.depthKept) / n, (st.depthUnstored - p.depthUnstored) / n, (st.colorKept - p.colorKept) / n,
            (st.commits - p.commits) / n, (st.syncs - p.syncs) / n, (st.texSyncs - p.texSyncs) / n,
            (st.uploadSyncs - p.uploadSyncs) / n, (st.signals - p.signals) / n, (st.heldSignals - p.heldSignals) / n, (st.texUploads - p.texUploads) / n,
            (st.texUploadBytes - p.texUploadBytes) / n / 1024.0, (st.presentUs - p.presentUs) / n / 1000.0,
@@ -3032,6 +3326,12 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
            (st.watchSkips - p.watchSkips) / n, (st.watchFaults - p.watchFaults) / n,
            (st.watchHostWrites - p.watchHostWrites) / n, (st.watchProtects - p.watchProtects) / n,
            (unsigned long long)st.watchPages);
+    PS_LOG("perf", "shadow maps a frame: %.2f drawn in place (given up %llu times; %.2f copies for a filter); world geometry: %.1f draws, %.1f left out whole, "
+           "%.0f of %.0f indices drawn (%.0f%%), %.1f draws not judged",
+           (st.shadowsInPlace - p.shadowsInPlace) / n, (unsigned long long)st.shadowBreaks, (st.shadowCopies - p.shadowCopies) / n, (st.worldDraws - p.worldDraws) / n,
+           (st.worldLeftOut - p.worldLeftOut) / n, (st.worldDrawn - p.worldDrawn) / n, (st.worldIndices - p.worldIndices) / n,
+           st.worldIndices > p.worldIndices ? 100.0 * (st.worldDrawn - p.worldDrawn) / (st.worldIndices - p.worldIndices) : 0.0,
+           (st.worldUnjudged - p.worldUnjudged) / n);
   }
   uint64_t gameFrames = swaps - _perfSwaps;
   if (gameFrames) {  // where the GPU thread's time went, per game frame

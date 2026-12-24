@@ -38,10 +38,11 @@ CPU = "apple-a12"  # (the oldest CPU iOS 18 runs on; clang's default for iOS is 
 BUNDLE_ID = "com.undercover.ios"
 APP = "Undercover"
 FRAMEWORKS = ["UIKit", "Foundation", "QuartzCore", "CoreGraphics", "UniformTypeIdentifiers", "Metal", "MetalFX", "GameController", "CoreMotion", "CoreHaptics", "AudioToolbox", "AVFAudio"]
-SOURCES = ["src/core", "src/app", "src/runtime", "src/gpu", "src/gpu/metal"]
+SOURCES = ["src/core", "src/app", "src/runtime", "src/runtime/mw", "src/modbuild", "src/gpu", "src/gpu/metal"]
 FFMPEG_LIB = os.path.join(ROOT, "out", "ffmpeg", "ios", "libffxma.a")
 GUEST_LIB = os.path.join(ROOT, "out", "guest", "ios", "libguest.a")
 PATCH = os.path.join(ROOT, "recomp", "xenonrecomp.patch")
+MOD_FILES = ["hdui.pak", "buttons_xbox.pak", "buttons_ps.pak"]  # (HD UI; the overhauls are built on the device, src/modbuild)
 EXE = ".exe" if os.name == "nt" else ""
 
 
@@ -355,10 +356,18 @@ def main():
 
     icons = make_icons(app_dir)
     assets = os.path.join(ROOT, "assets")
-    shutil.copy(os.path.join(assets, "hero.png"), os.path.join(app_dir, "hero.png"))  # the launcher's hero image
+    for name in ("hero.png", "director-hero.png", "reformed-hero.png", "uce-hero.png"):  # the launcher's hero image, and an overhaul's
+        shutil.copy(os.path.join(assets, name), app_dir)
     # the shaders and pipelines the game uses, built at its first start (tools/pipeline_list.py)
     subprocess.run([sys.executable, os.path.join(ROOT, "tools", "pipeline_list.py"), "build"], check=True)
     shutil.copy(os.path.join(ROOT, "out", "pipelines.bin"), app_dir)
+    # HD UI's files, made from its download (left out of the app when they aren't there)
+    for name in MOD_FILES:
+        pack = os.path.join(ROOT, "out", "mods", "app", name)
+        if os.path.exists(pack):
+            shutil.copy(pack, app_dir)
+        else:
+            print(f"no out/mods/app/{name}: the app is built without it")
     for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
     with open(os.path.join(app_dir, "Info.plist"), "wb") as f:

@@ -295,7 +295,7 @@ std::string ObjectWaitReport(double seconds) {
   QueryWaits(&queries, &queryNs);
   char buf[320];
   snprintf(buf, sizeof buf, "timed checks a second: %.0f on objects (%llu in all found theirs signalled without an import), "
-           "%.0f on GPU memory, %.0f on the frame flag, %.0f on D3D's fence; the sun's query: %.1f waits a second, %.2f ms each",
+           "%.0f on GPU memory, %.0f on the frame flag, %.0f on D3D's fence; the adverts' queries: %.1f waits a second, %.2f ms each",
            rate[kCheckObjects], (unsigned long long)(found - lastFound), rate[kCheckGpuMemory], rate[kCheckFrameFlag], rate[kCheckFence],
            seconds > 0 ? queries / seconds : 0.0, queries ? queryNs / 1e6 / queries : 0.0);
   lastFound = found;

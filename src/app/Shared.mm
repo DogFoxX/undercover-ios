@@ -1,5 +1,7 @@
 #import "Shared.h"
 
+#import "Mods.h"
+
 #import "PadNav.h"
 
 #import <Metal/Metal.h>
@@ -155,6 +157,85 @@ NSString* PSPlayTime(int64_t s) {
 
 @implementation PSSettings {
   NSMutableSet<NSString*>* _cheats;  // the ones that are on
+  NSMutableDictionary<NSString*, NSString*>* _modOptions;
+}
+
++ (NSDictionary<NSString*, NSArray<NSString*>*>*)modOptionValues {
+  NSArray *part = @[ @"on", @"off" ], *extra = @[ @"off", @"on" ];
+  return @{
+    @"directorsCutLighting" : part, @"directorsCutHandling" : part, @"directorsCutCamera" : part, @"directorsCutPolice" : part,
+    @"directorsCutRivals" : part, @"directorsCutRivalSpeed" : part, @"directorsCutSounds" : part,
+    @"reformedLighting" : part, @"reformedHandling" : part, @"reformedCamera" : part, @"reformedPolice" : part,
+    @"reformedRivals" : part, @"reformedTextures" : part, @"reformedCars" : part, @"reformedSounds" : part,
+    // (its installer's on/off extras; those that are on here are what it has anyway)
+    @"reformedPinkSlips" : part, @"reformedPatrols" : part, @"reformedShake" : part, @"reformedGearCamera" : part,
+    @"reformedPauseLook" : part, @"reformedCrashDamage" : part, @"reformedWhine" : part,
+    @"reformedCollisions" : extra, @"reformedPlayerDamage" : extra, @"reformedRivalDamage" : extra, @"reformedCopRewards" : extra,
+    @"reformedPortCity" : extra, @"reformedFinishSmoke" : extra, @"reformedTransporter" : extra,
+    // (Project Reformed's either/or choices: the first is what its installer picks; the others are names in mods.dat, packs or looks.h)
+    @"reformedHandlingMode" : @[ @"mw", @"run" ],
+    @"reformedDifficulty" : @[ @"normal", @"easy", @"hard" ],
+    @"reformedLook" : @[ @"ucve", @"evolved", @"evowet", @"xenia", @"x360", @"game" ],
+    @"reformedView" : @[ @"dynamic", @"static", @"run", @"special", @"game" ],
+    @"reformedCloseFov" : @[ @"style", @"70", @"75", @"80", @"85", @"90", @"100" ],  // (each camera style has its own)
+    @"reformedFarFov" : @[ @"style", @"70", @"75", @"80", @"85", @"90", @"100" ],
+    @"reformedNitrous" : @[ @"game", @"flame", @"gold", @"candy", @"bluespark", @"blue", @"purple", @"violet", @"pink" ],
+    @"reformedRoute" : @[ @"orange", @"purple", @"white", @"green", @"pink" ],
+    @"reformedHud" : @[ @"reformed", @"gold", @"70", @"beta", @"game" ],
+    @"reformedCops" : @[ @"51", @"70", @"game" ],
+    @"reformedReshade" : @[ @"off", @"ucve", @"cinematic", @"sunny", @"sunny_cold", @"sunny_bloomy", @"noon", @"noon_wet" ],
+    @"reformedCity" : part,  // (Retextured Tri-City)
+    // Undercover Exposed: its installer's switches and choices; the first is what it picks.
+    @"exposedCars" : part, @"exposedPresets" : part, @"exposedPhysics" : part, @"exposedRetunes" : part, @"exposedVisuals" : part,
+    @"exposedShading" : part, @"exposedDamage" : part, @"exposedNitrousLook" : part, @"exposedCameras" : part, @"exposedDodge" : part,
+    @"exposedHighway" : part, @"exposedDarkSmoke" : part, @"exposedUnlocks" : part, @"exposedRivalSkill" : part, @"exposedPolice" : part,
+    @"exposedHeat" : part, @"exposedStarters" : part, @"exposedMusic" : part, @"exposedTuning" : part, @"exposedTraffic" : part,
+    @"exposedTextures" : part, @"exposedLights" : part, @"exposedWorld" : part, @"exposedHints" : part, @"exposedChallenges" : extra,
+    @"exposedNoLimiters" : extra, @"exposedM3Engine" : extra, @"exposedPaint" : extra, @"exposedBosses" : extra, @"exposedNoPatrols" : extra,
+    @"exposedDifficulty" : @[ @"medium", @"easy", @"hard" ],
+    @"exposedTime" : @[ @"day", @"daynight", @"night", @"cycle", @"vanilla" ],
+    @"exposedBarriers" : @[ @"yellow", @"cyan", @"green", @"purple", @"red", @"exient" ],
+    @"exposedTuningPage" : @[ @"default", @"vanilla", @"tranny1", @"tranny2", @"suspensiona", @"misc" ],
+    @"exposedRoute" : @[ @"orange", @"blue", @"white", @"red", @"green", @"purple", @"vanilla" ],
+    @"exposedNitrousShape" : @[ @"vanilla", @"puff", @"thin" ],
+    @"exposedNitrousColour" : @[ @"vanilla", @"red", @"green", @"cyan", @"yellow", @"purple" ],
+    @"exposedHud" : @[ @"exposed", @"legacy", @"game" ],
+    @"exposedPlate" : @[ @"yellow", @"red", @"purple", @"white", @"game" ],
+    @"mwRivals" : extra, @"mwPolice" : extra, @"mwRevLimiter" : part,
+    @"hdUiButtons" : @[ @"xbox", @"playstation" ],
+  };
+}
+
+- (NSString*)modOption:(NSString*)name {
+  if (NSString* picked = _modOptions[name]) return picked;
+  if ([name isEqualToString:@"hdUiButtons"] && PSPadIsPlayStation()) return @"playstation";
+  return PSSettings.modOptionValues[name].firstObject;
+}
+
+- (BOOL)modOptionOn:(NSString*)name { return [[self modOption:name] isEqualToString:@"on"]; }
+
+- (void)setModOption:(NSString*)name to:(NSString*)value {
+  if (!_modOptions) _modOptions = [NSMutableDictionary dictionary];
+  if ([PSSettings.modOptionValues[name] containsObject:value]) _modOptions[name] = value;
+}
+
++ (BOOL)hdSupported {
+  static BOOL supported;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    if (@available(iOS 16.4, *)) supported = MTLCreateSystemDefaultDevice().supportsBCTextureCompression;
+  });
+  return supported;
+}
+
+- (NSString*)usedOverhaul {
+  NSDictionary* mods = @{@"directorsCut" : @(PSModDirectorsCut), @"reformed" : @(PSModReformed), @"exposed" : @(PSModExposed)};
+  NSNumber* mod = mods[self.overhaul];
+  return mod && PSBuiltModDir(PSMod(mod.integerValue)) ? self.overhaul : @"off";
+}
+
++ (NSString*)modFile:(NSString*)name {
+  return [NSBundle.mainBundle pathForResource:name.stringByDeletingPathExtension ofType:name.pathExtension];
 }
 
 + (NSArray<NSString*>*)cheatNames {
@@ -216,6 +297,12 @@ NSString* PSPlayTime(int64_t s) {
       s.skipStartScreen = [d[@"skipStartScreen"] boolValue];
       s.skipCareerVideos = [d[@"skipCareerVideos"] boolValue];
       s.freeRoamMusic = [d[@"freeRoamMusic"] boolValue];
+      if ([d[@"musicCard"] isKindOfClass:NSNumber.class]) s.musicCard = [d[@"musicCard"] boolValue];
+      if ([@[ @"off", @"directorsCut", @"reformed", @"exposed" ] containsObject:d[@"overhaul"]]) s.overhaul = d[@"overhaul"];
+      s.mwPhysics = [d[@"mwPhysics"] boolValue];
+      s.hdUi = [d[@"hdUi"] boolValue];
+      if ([d[@"modOptions"] isKindOfClass:NSDictionary.class])
+        for (NSString* name in PSSettings.modOptionValues) [s setModOption:name to:d[@"modOptions"][name]];
       if ([d[@"cheats"] isKindOfClass:NSArray.class])
         for (NSString* name in PSSettings.cheatNames) [s setCheat:name on:[d[@"cheats"] containsObject:name]];
       if ([PSSettings.cheatMultipliers containsObject:d[@"costToState"]]) s.costToState = [d[@"costToState"] integerValue];
@@ -323,6 +410,11 @@ NSString* PSPlayTime(int64_t s) {
   self.skipStartScreen = NO;
   self.skipCareerVideos = NO;
   self.freeRoamMusic = NO;
+  self.musicCard = YES;
+  self.overhaul = @"off";
+  self.mwPhysics = NO;
+  self.hdUi = NO;
+  _modOptions = nil;
   _cheats = nil;
   self.costToState = 1;
   self.reputation = 1;
@@ -383,6 +475,11 @@ NSString* PSPlayTime(int64_t s) {
     @"skipStartScreen" : @(self.skipStartScreen),
     @"skipCareerVideos" : @(self.skipCareerVideos),
     @"freeRoamMusic" : @(self.freeRoamMusic),
+    @"musicCard" : @(self.musicCard),
+    @"overhaul" : self.overhaul,
+    @"mwPhysics" : @(self.mwPhysics),
+    @"hdUi" : @(self.hdUi),
+    @"modOptions" : _modOptions ?: @{},
     @"cheats" : [_cheats.allObjects sortedArrayUsingSelector:@selector(compare:)] ?: @[],
     @"costToState" : @(self.costToState),
     @"reputation" : @(self.reputation),

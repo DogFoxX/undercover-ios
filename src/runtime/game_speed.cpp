@@ -8,6 +8,7 @@
 #include <atomic>
 
 #include "cheats.h"
+#include "mods_live.h"
 #include "rt.h"
 
 namespace {
@@ -29,4 +30,5 @@ PPC_FUNC(sub_8263D2B8) {
   g_ticks += uint32_t(std::max(0, int32_t(rt::Ld32(kFrameTicks))));
   g_frames++;
   rt::CheatsFrame(ctx, base);
+  rt::ModsFrame(ctx, base);
 }

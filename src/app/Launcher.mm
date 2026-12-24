@@ -9,6 +9,8 @@
 #import "Fold.h"
 #import "Game.h"
 #import "Gyro.h"
+#import "ModOptions.h"
+#import "Mods.h"
 #import "PadNav.h"
 #import "Remap.h"
 #import "Shared.h"
@@ -18,6 +20,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -30,7 +33,7 @@
 #include "../gpu/gpu.h"
 #include "../runtime/title_update.h"
 
-typedef NS_ENUM(NSInteger, PSPick) { PSPickIso, PSPickDlc, PSPickProfiles, PSPickTu };
+typedef NS_ENUM(NSInteger, PSPick) { PSPickIso, PSPickDlc, PSPickProfiles, PSPickTu, PSPickMod, PSPickModFolder };
 
 // The tab carousel: pages follow the finger and snap to the nearest. A drag
 // that starts on a button, toggle or dropdown still pages; one on a slider
@@ -123,11 +126,14 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
   NSInteger _tab;
   __weak UILabel* _drawnHelp;  // Upscaling: the size the game is drawn at (follows the Render Scale slider)
   BOOL _dlcExpanded;
+  NSMutableSet<NSString*>* _openOptions;  // the mods whose "Extra Options" are open
   NSString* _flipped;                     // the switch that is being used right now
   PSPick _pick;
   UIView* _hud;
   UILabel* _hudLabel;
   UIProgressView* _hudBar;
+  UIImageView* _hero;
+  UIButton* _hudStop;         // while mods are built
 
   ps::GameIsoInfo _iso;
   std::vector<ps::GameIsoInfo> _rejected;
@@ -139,6 +145,11 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
   BOOL _appliedUsed;          // it is for the loaded ISO
   BOOL _copyingIso;           // (its .part file is in use)
   BOOL _applyingTu;
+  NSArray<PSFoundMod*>* _found;  // the overhauls' downloads that are there (Mods.h)
+  NSArray<NSString*>* _odd;      // and other archives beside them
+  NSMutableDictionary<NSString*, NSString*>* _modErrors;  // by download (its mark): why it wasn't built
+  BOOL _buildingMods;
+  std::atomic<bool> _stopBuilding;
   std::string _tuAutoTried;   // a file in Documents applied by itself (once a launch, even if it fails)
   rt::TitleUpdateCheck _tu;   // whether there is an update for the loaded ISO (applied, or _tuPath)
 }
@@ -153,6 +164,7 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
   _tabNames = @[ @"Display", @"Performance", @"Game", @"Controls", @"Cheats", @"System" ];  // (PSTab)
   [self buildHome];
   _pad = [[PSPadNav alloc] initWithRoot:self];
+  PSClearModLeftovers();
 
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(refresh)
@@ -212,9 +224,15 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
   return s;
 }
 
+// The picture on top: the overhaul's own while one is on (all are of one size).
+- (void)showHero {
+  NSString* name = @{ @"directorsCut" : @"director-hero", @"reformed" : @"reformed-hero", @"exposed" : @"uce-hero" }[PSSettings.shared.usedOverhaul];
+  _hero.image = (name ? [UIImage imageNamed:name] : nil) ?: [UIImage imageNamed:@"hero"];
+}
+
 - (void)buildHome {
   UIImage* image = [UIImage imageNamed:@"hero"];
-  UIImageView* hero = [[UIImageView alloc] initWithImage:image];
+  UIImageView* hero = _hero = [[UIImageView alloc] initWithImage:image];
   hero.contentMode = UIViewContentModeScaleAspectFit;
   hero.isAccessibilityElement = YES;
   hero.accessibilityLabel = @"Need for Speed Undercover";
@@ -588,6 +606,7 @@ static std::string fs_name(const std::string& path) {
 }
 
 - (void)refresh {
+  [self showHero];
   // ISO: first US .iso at the top level of the app's root wins.
   _iso = ps::GameIsoInfo();
   _rejected.clear();
@@ -627,12 +646,14 @@ static std::string fs_name(const std::string& path) {
   [self showHome];
   [self showManager];
   [self buildTab];
+  [self findMods];
 }
 
 - (void)controllersChanged {
   dispatch_async(dispatch_get_main_queue(), ^{
     for (UIView* v in self->_tabKeys) v.hidden = !PSPadConnected();
     [self buildPage:kTabControls];
+    [self buildPage:kTabGame];  // (HD UI's Button Icons)
   });
 }
 
@@ -681,6 +702,7 @@ static std::string fs_name(const std::string& path) {
   if (!_settings) return;
   for (NSUInteger i = 0; i < _tabs.arrangedSubviews.count; i++)
     PSStyleChoice((UIButton*)_tabs.arrangedSubviews[i], (NSInteger)i == _tab);
+  [self showHero];
   for (NSUInteger i = 0; i < _sections.count; i++) [self buildPage:(NSInteger)i];
   [self keepPadOnPage];
 }
@@ -1462,6 +1484,312 @@ static NSString* PSCash(int64_t cash) {
   [self changeTab];
 }
 
+// Of something that opens: to the right while it is closed, down while it is open.
+static UIImage* PSChevron(BOOL open) {
+  UIImage* i = [UIImage systemImageNamed:open ? @"chevron.down" : @"chevron.right"
+                       withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12
+                                                                                         weight:UIImageSymbolWeightSemibold]];
+  return [i imageWithTintColor:PS_ACCENT renderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+// A built-in mod: its switch, and below it who made it, a link to its page. With `link` only that text is the link
+// (for an address too long to show).
+- (UIView*)mod:(NSString*)title
+          help:(NSString*)help
+          from:(NSString*)from
+          page:(NSString*)page
+          link:(NSString*)link
+            on:(BOOL)on
+       enabled:(BOOL)enabled
+      onChange:(void (^)(BOOL))change {
+  UIView* row = [self toggle:title help:help on:on action:nil];
+  __weak PSLauncher* weakSelf = self;
+  [self onSwitch:row do:^(BOOL on) {
+    change(on);
+    [PSSettings.shared save];
+    [weakSelf changeTab];
+  }];
+  if (!enabled) [self grey:row];
+  UIButton* who = PSLink(link ?: [NSString stringWithFormat:@"By %@ · %@", from, page], [@"https://" stringByAppendingString:page]);
+  who.titleLabel.adjustsFontSizeToFitWidth = YES;
+  who.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+  who.accessibilityHint = @"Opens the mod's page";
+  UIView* credit = who;
+  if (link) {
+    UILabel* by = PSBody([NSString stringWithFormat:@"By %@ ·", from]);
+    by.font = [UIFont systemFontOfSize:13];
+    by.textColor = PS_ACCENT;
+    [by setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView* line = [[UIStackView alloc] initWithArrangedSubviews:@[ by, who ]];
+    line.alignment = UIStackViewAlignmentCenter;
+    line.spacing = 4;
+    credit = line;
+  }
+  UIStackView* all = [[UIStackView alloc] initWithArrangedSubviews:@[ row, credit ]];
+  all.axis = UILayoutConstraintAxisVertical;
+  all.spacing = 2;
+  return all;
+}
+
+// "Extra Options" under a mod that is on: closed at first, a tap opens or closes
+// it. The stack its options go into, or nil while it is closed.
+- (UIStackView*)extraOptions:(NSString*)mod in:(UIStackView*)s {
+  if (!_openOptions) _openOptions = [NSMutableSet set];
+  BOOL open = [_openOptions containsObject:mod];
+  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  [b setTitle:@"Extra Options" forState:UIControlStateNormal];
+  [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+  b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+  [b setImage:PSChevron(open) forState:UIControlStateNormal];
+  b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+  b.titleEdgeInsets = UIEdgeInsetsMake(0, 8, 0, -8);
+  b.contentEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 8);
+  b.accessibilityValue = open ? @"Expanded" : @"Collapsed";
+  [b.heightAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
+  __weak PSLauncher* weakSelf = self;
+  [b addAction:[UIAction actionWithHandler:^(UIAction*) {
+       PSLauncher* me = weakSelf;
+       if (!me) return;
+       if (open) [me->_openOptions removeObject:mod];
+       else [me->_openOptions addObject:mod];
+       [me changeTab];
+     }]
+      forControlEvents:UIControlEventTouchUpInside];
+  [s addArrangedSubview:b];
+  if (!open) return nil;
+  UIStackView* o = [UIStackView new];
+  o.axis = UILayoutConstraintAxisVertical;
+  o.spacing = 14;
+  o.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 0);  // (under the title, not the chevron)
+  o.layoutMarginsRelativeArrangement = YES;
+  [s addArrangedSubview:o];
+  return o;
+}
+
+// Options of a mod, in its "Extra Options" (PSSettings modOption:).
+- (PSMenuButton*)option:(NSString*)title name:(NSString*)name names:(NSArray<NSString*>*)names in:(UIStackView*)s {
+  PSSettings* st = PSSettings.shared;
+  PSMenuButton* b = [self dropdown:title
+                            values:PSSettings.modOptionValues[name]
+                             names:names
+                          selected:[st modOption:name]
+                           enabled:nil
+                            onPick:^(NSString* v) {
+                              [st setModOption:name to:v];
+                              [st save];
+                            }];
+  [s addArrangedSubview:b];
+  return b;
+}
+
+// One with choices under it: the page is built again, to show or hide them.
+- (void)partToggle:(NSString*)title help:(NSString*)help name:(NSString*)name in:(UIStackView*)s {
+  UIView* row = [self toggle:title help:help on:[PSSettings.shared modOptionOn:name] action:nil];
+  __weak PSLauncher* weakSelf = self;
+  [self onSwitch:row do:^(BOOL on) {
+    [PSSettings.shared setModOption:name to:on ? @"on" : @"off"];
+    [PSSettings.shared save];
+    [weakSelf changeTab];
+  }];
+  [s addArrangedSubview:row];
+}
+
+- (void)optionToggle:(NSString*)title help:(NSString*)help name:(NSString*)name in:(UIStackView*)s {
+  PSSettings* st = PSSettings.shared;
+  UIView* row = [self toggle:title help:help on:[[st modOption:name] isEqualToString:@"on"] action:nil];
+  [self onSwitch:row do:^(BOOL on) {
+    [st setModOption:name to:on ? @"on" : @"off"];
+    [st save];
+  }];
+  [s addArrangedSubview:row];
+}
+
+// ---- the overhauls: the player's own downloads (Mods.h) ----
+
+static NSString* PSModSetting(PSMod mod) { return @[ @"directorsCut", @"reformed", @"exposed", @"" ][NSUInteger(mod)]; }
+
+- (void)buildOverhauls:(UIStackView*)page {
+  UIStackView* s = [self card:@"Overhauls" in:page];
+  BOOL any = NO;
+  for (NSInteger i = 0; i < kPSModCount; i++) any |= PSBuiltModDir(PSMod(i)) != nil || [self foundMod:PSMod(i)] != nil;
+  if (!any) {
+    [s addArrangedSubview:PSSubheader(@"No mods found")];
+    [s addArrangedSubview:PSHelp([NSString stringWithFormat:
+        @"These mods are supported. Put a mod's download, as it is, in the \"mods\" folder: in Files, On My %@ › Undercover › mods. "
+        @"Or choose it below. The app then installs it, made over for this version of the game. You can have one of them, or all.",
+        UIDevice.currentDevice.model])];
+  }
+  // (only one can be on: while one is, the others are greyed out)
+  [self overhaul:PSModDirectorsCut
+            help:@"New lighting, handling and camera, tougher police and faster rivals"
+            from:@"5PKDrive"
+            page:@"nfsmods.xyz/mod/7696"
+              in:s];
+  [s addArrangedSubview:[self divider]];
+  [self overhaul:PSModReformed
+            help:@"New cars, sounds, handling, lighting, skies, races and rivals"
+            from:@"LegSolo and the Reformed team"
+            page:@"nfsmods.xyz/mod/1998"
+              in:s];
+  [s addArrangedSubview:[self divider]];
+  [self overhaul:PSModExposed
+            help:@"New cars, rivals, handling, visuals, HUD and police"
+            from:@"needeka, dark55588 and the UCE team"
+            page:@"nfsmods.xyz/mod/4014"
+              in:s];
+  [s addArrangedSubview:[self divider]];
+  for (NSString* line in _odd) [s addArrangedSubview:PSHelp(line)];
+  [s addArrangedSubview:[self picker:@"Choose Mod from Files"
+                                help:@"Accepts the download of one of these mods (.zip, .7z or .rar), whatever its name"
+                              action:@selector(pickMod)]];
+  if (NSURL* other = PSOtherModsFolder())
+    [s addArrangedSubview:[self picker:@"Stop Using the Other Folder"
+                                  help:[NSString stringWithFormat:@"The app also looks for mods in \"%@\"", other.lastPathComponent]
+                                action:@selector(dropModFolder)]];
+  else
+    [s addArrangedSubview:[self picker:@"Use Another Folder"
+                                  help:@"A \"mods\" folder in Downloads, for example. iOS lets the app look there once you have chosen it"
+                                action:@selector(pickModFolder)]];
+}
+
+- (PSFoundMod*)foundMod:(PSMod)mod {
+  for (PSFoundMod* f in _found)
+    if (f.mod == mod) return f;
+  return nil;
+}
+
+// One of them: its switch and options once it is built, else what is missing.
+- (void)overhaul:(PSMod)mod help:(NSString*)help from:(NSString*)from page:(NSString*)page in:(UIStackView*)s {
+  PSSettings* st = PSSettings.shared;
+  NSString *name = PSModSetting(mod), *used = st.usedOverhaul;
+  if (PSBuiltModDir(mod)) {
+    const BOOL on = [used isEqualToString:name];
+    UIStackView* row = (UIStackView*)[self mod:PSModName(mod)
+                                          help:help
+                                          from:from
+                                          page:page
+                                          link:nil
+                                            on:on
+                                       enabled:on || [used isEqualToString:@"off"]
+                                      onChange:^(BOOL on) { st.overhaul = on ? name : @"off"; }];
+    [row addArrangedSubview:[self removeButton:mod]];
+    [s addArrangedSubview:row];
+    if (UIStackView* o = on ? [self extraOptions:name in:s] : nil) [self rowsOf:mod in:o];
+    return;
+  }
+  UIStackView* row = [UIStackView new];
+  row.axis = UILayoutConstraintAxisVertical;
+  row.spacing = 2;
+  UILabel* title = PSBody(PSModName(mod));
+  title.textColor = [UIColor colorWithWhite:1 alpha:0.4];
+  [row addArrangedSubview:title];
+  [row addArrangedSubview:PSHelp(help)];
+  PSFoundMod* found = [self foundMod:mod];
+  NSString* state = [NSString stringWithFormat:@"Not found: %@", PSModDownload(mod)];
+  if (found) {
+    NSString* file = found.url.lastPathComponent;
+    NSString* error = _modErrors[found.mark];
+    state = error ? [NSString stringWithFormat:@"%@ wasn't installed: %@", file, error]
+            : _iso.isUS ? [NSString stringWithFormat:@"Found: %@", file]
+                        : [NSString stringWithFormat:@"Found: %@. It is installed once the game's ISO is loaded", file];
+  } else if (PSModIsOutdated(mod)) {
+    state = [NSString stringWithFormat:@"This version of the app has to install it again: add %@ once more", PSModDownload(mod)];
+  }
+  [row addArrangedSubview:PSHelp(state)];
+  UIButton* who = PSLink([NSString stringWithFormat:@"By %@ · %@", from, page], [@"https://" stringByAppendingString:page]);
+  who.titleLabel.adjustsFontSizeToFitWidth = YES;
+  who.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+  who.accessibilityHint = @"Opens the mod's page";
+  [row addArrangedSubview:who];
+  if (found && _iso.isUS) {
+    __weak PSLauncher* weakSelf = self;
+    [row addArrangedSubview:[self smallButton:@"Install" color:UIColor.systemBlueColor do:^{ [weakSelf buildMods:@[ found ]]; }]];
+  }
+  [s addArrangedSubview:row];
+}
+
+- (UIButton*)smallButton:(NSString*)title color:(UIColor*)color do:(void (^)(void))action {
+  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  [b setTitle:title forState:UIControlStateNormal];
+  [b setTitleColor:color forState:UIControlStateNormal];
+  b.titleLabel.font = [UIFont systemFontOfSize:14];
+  b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+  [b.heightAnchor constraintGreaterThanOrEqualToConstant:30].active = YES;
+  [b addAction:[UIAction actionWithHandler:^(UIAction*) { action(); }] forControlEvents:UIControlEventTouchUpInside];
+  return b;
+}
+
+- (UIButton*)removeButton:(PSMod)mod {
+  __weak PSLauncher* weakSelf = self;
+  UIButton* b = [self smallButton:[NSString stringWithFormat:@"Remove (%@)", PSFormatBytes(PSBuiltModBytes(mod))]
+                            color:UIColor.systemRedColor
+                               do:^{ [weakSelf askRemoveMod:mod]; }];
+  b.accessibilityLabel = [NSString stringWithFormat:@"Remove %@, %@", PSModName(mod), PSFormatBytes(PSBuiltModBytes(mod))];
+  return b;
+}
+
+- (void)askRemoveMod:(PSMod)mod {
+  UIViewController* over = [self front];
+  if (over != self && ![over isKindOfClass:PSSheet.class]) return;  // (tapped twice)
+  PSAlert* a = [[PSAlert alloc] initWithTitle:[NSString stringWithFormat:@"Remove %@?", PSModName(mod)]
+                                      message:[NSString stringWithFormat:@"What the app installed for it (%@) is deleted. The mod's download, your saves and the "
+                                                                         @"game stay as they are.",
+                                                                         PSFormatBytes(PSBuiltModBytes(mod))]];
+  [a add:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
+  __weak PSLauncher* weakSelf = self;
+  [a add:@"Remove" style:UIAlertActionStyleDestructive handler:^{
+    PSLauncher* me = weakSelf;
+    if (!me) return;
+    for (PSFoundMod* f in me->_found)  // (or it would be built again at once)
+      if (f.mod == mod) PSPassOverMod(f.mark, YES);
+    PSRemoveMod(mod);
+    PSSettings* st = PSSettings.shared;
+    if ([st.overhaul isEqualToString:PSModSetting(mod)]) {
+      st.overhaul = @"off";
+      [st save];
+    }
+    [me changeTab];
+  }];
+  [self show:a.controller];
+}
+
+// An overhaul's options (ModOptions.h).
+- (void)rowsOf:(PSMod)overhaul in:(UIStackView*)o {
+  for (PSModRow* r in PSModRows(overhaul)) {
+    UIView* above = o.arrangedSubviews.lastObject;
+    if (r.kind == PSModRowSwitch) {
+      if (r.part) [self partToggle:r.title help:r.help name:r.name in:o];
+      else [self optionToggle:r.title help:r.help name:r.name in:o];
+    } else if (r.kind == PSModRowChoice) {
+      [self option:r.title name:r.name names:r.names in:o];
+    } else {
+      if (above && r.kind != PSModRowGet) [o setCustomSpacing:2 afterView:above];
+      [o addArrangedSubview:r.kind == PSModRowRemove ? [self removeButton:r.mod] : PSHelp(r.help)];
+    }
+    if (!r.enabled) [self grey:o.arrangedSubviews.lastObject];
+  }
+}
+
+// Mods of the driving itself (src/runtime/mw_physics.h), in the app.
+- (void)buildHandling:(UIStackView*)page {
+  PSSettings* st = PSSettings.shared;
+  UIStackView* s = [self card:@"Handling" in:page];
+  [s addArrangedSubview:[self mod:@"MW Physics"
+                             help:@"Your car drives as in Need for Speed Most Wanted (2005): its engine, gearbox, suspension and tyres. It replaces "
+                                  @"the overhauls' handling. Cars that it has no data for keep the game's own"
+                             from:@"gaycoderprincess"
+                             page:@"nfsmods.xyz/mod/7339"
+                             link:nil
+                               on:st.mwPhysics
+                          enabled:YES
+                         onChange:^(BOOL on) { st.mwPhysics = on; }]];
+  if (UIStackView* o = st.mwPhysics ? [self extraOptions:@"mwPhysics" in:s] : nil) {
+    [self optionToggle:@"Rivals Too" help:nil name:@"mwRivals" in:o];
+    [self optionToggle:@"Police Too" help:nil name:@"mwPolice" in:o];
+    [self optionToggle:@"Rev Limiter" help:@"The engine cuts out at the red line, as in Most Wanted" name:@"mwRevLimiter" in:o];
+  }
+}
+
 - (void)buildGame:(UIStackView*)page {
   UIStackView* s = [self card:@"Skip Startup and Cutscenes" in:page];
   PSSettings* st = PSSettings.shared;
@@ -1475,19 +1803,35 @@ static NSString* PSCash(int64_t cash) {
                                   on:st.skipCareerVideos
                               action:@selector(skipCareer:)]];
 
+  [self buildOverhauls:page];
+  [self buildHandling:page];
+
+  const BOOL hd = PSSettings.hdSupported;
   s = [self card:@"Misc" in:page];
+  if ([PSSettings modFile:@"hdui.pak"]) {
+    const BOOL hdUi = hd && st.hdUi;
+    [s addArrangedSubview:[self mod:@"HD UI"
+                               help:hd ? @"Sharper menus, HUD, icons and fonts"
+                                       : @"Sharper menus, HUD, icons and fonts. Needs an A17 Pro chip or newer"
+                               from:@"Gxbbykko"
+                               page:@"github.com/Gxbbykko/Undercover-HD-User-Interface-Package"
+                               link:@"Github Source"
+                                 on:hdUi
+                            enabled:hd
+                           onChange:^(BOOL on) { st.hdUi = on; }]];
+    if (UIStackView* o = hdUi ? [self extraOptions:@"hdUi" in:s] : nil)
+      [self option:@"Button Icons" name:@"hdUiButtons" names:@[ @"Xbox", @"PlayStation" ] in:o];
+    [s addArrangedSubview:[self divider]];
+  }
   [s addArrangedSubview:[self toggle:@"Music in Free Roam"
                                 help:@"Plays the races' songs while you drive around. The original game has no music there"
                                   on:st.freeRoamMusic
                               action:@selector(freeRoamMusicChanged:)]];
-}
-
-// Of something that opens: to the right while it is closed, down while it is open.
-static UIImage* PSChevron(BOOL open) {
-  UIImage* i = [UIImage systemImageNamed:open ? @"chevron.down" : @"chevron.right"
-                       withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12
-                                                                                         weight:UIImageSymbolWeightSemibold]];
-  return [i imageWithTintColor:PS_ACCENT renderingMode:UIImageRenderingModeAlwaysOriginal];
+  if (st.freeRoamMusic)
+    [s addArrangedSubview:[self toggle:@"Show Music Card"
+                                  help:@"Shows each song's name and artist above the minimap as it starts, like in the garage"
+                                    on:st.musicCard
+                                action:@selector(musicCardChanged:)]];
 }
 
 // The cheats (src/runtime/cheats.h): one section without a title.
@@ -1888,6 +2232,11 @@ static UIImage* PSChevron(BOOL open) {
 - (void)freeRoamMusicChanged:(UISwitch*)sw {
   PSSettings.shared.freeRoamMusic = sw.on;
   [PSSettings.shared save];
+  [self changeTab];
+}
+- (void)musicCardChanged:(UISwitch*)sw {
+  PSSettings.shared.musicCard = sw.on;
+  [PSSettings.shared save];
 }
 - (void)skipStartScreen:(UISwitch*)sw {
   PSSettings.shared.skipStartScreen = sw.on;
@@ -1957,6 +2306,17 @@ static UIImage* PSChevron(BOOL open) {
   if (UTType* gb = [UTType typeWithFilenameExtension:@"00000000000GB"]) [types addObject:gb];
   [self presentPicker:types kind:PSPickTu];
 }
+- (void)pickMod {
+  NSMutableArray<UTType*>* types = [NSMutableArray arrayWithObject:UTTypeArchive];
+  for (NSString* end in @[ @"zip", @"7z", @"rar" ])
+    if (UTType* t = [UTType typeWithFilenameExtension:end]) [types addObject:t];
+  [self presentPicker:types kind:PSPickMod];
+}
+- (void)pickModFolder { [self presentPicker:@[ UTTypeFolder ] kind:PSPickModFolder]; }
+- (void)dropModFolder {
+  PSSetOtherModsFolder(nil);
+  [self refresh];
+}
 - (void)pickProfiles { [self presentPicker:@[ UTTypeZIP ] kind:PSPickProfiles]; }
 
 - (void)documentPicker:(UIDocumentPickerViewController*)c didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
@@ -1965,6 +2325,12 @@ static UIImage* PSChevron(BOOL open) {
     case PSPickDlc: [self importDlc:urls]; break;
     case PSPickProfiles: [self importProfiles:urls.firstObject]; break;
     case PSPickTu: [self importTu:urls.firstObject]; break;
+    case PSPickMod: [self importMod:urls.firstObject]; break;
+    case PSPickModFolder:
+      if (urls.firstObject && !PSSetOtherModsFolder(urls.firstObject))
+        [self alert:@"Folder not used" message:@"iOS doesn't let the app keep access to it."];
+      [self refresh];
+      break;
   }
 }
 
@@ -1983,10 +2349,18 @@ static UIImage* PSChevron(BOOL open) {
     _hudLabel.textAlignment = NSTextAlignmentCenter;
     _hudBar = [UIProgressView new];
     _hudBar.progressTintColor = PS_ACCENT;
-    for (UIView* v in @[ _hud, box, _hudLabel, _hudBar ]) v.translatesAutoresizingMaskIntoConstraints = NO;
+    _hudStop = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_hudStop setTitle:@"Cancel" forState:UIControlStateNormal];
+    _hudStop.titleLabel.font = [UIFont systemFontOfSize:16];
+    [_hudStop setTitleColor:UIColor.systemBlueColor forState:UIControlStateNormal];
+    [_hudStop addTarget:self action:@selector(stopBuilding) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView* foot = [[UIStackView alloc] initWithArrangedSubviews:@[ _hudBar, _hudStop ]];
+    foot.axis = UILayoutConstraintAxisVertical;
+    foot.spacing = 14;
+    for (UIView* v in @[ _hud, box, _hudLabel, foot ]) v.translatesAutoresizingMaskIntoConstraints = NO;
     [_hud addSubview:box];
     [box.contentView addSubview:_hudLabel];
-    [box.contentView addSubview:_hudBar];
+    [box.contentView addSubview:foot];
     [NSLayoutConstraint activateConstraints:@[
       [box.centerXAnchor constraintEqualToAnchor:_hud.centerXAnchor],
       [box.centerYAnchor constraintEqualToAnchor:_hud.centerYAnchor],
@@ -1994,15 +2368,16 @@ static UIImage* PSChevron(BOOL open) {
       [_hudLabel.topAnchor constraintEqualToAnchor:box.topAnchor constant:20],
       [_hudLabel.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:16],
       [_hudLabel.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-16],
-      [_hudBar.topAnchor constraintEqualToAnchor:_hudLabel.bottomAnchor constant:14],
-      [_hudBar.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:16],
-      [_hudBar.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-16],
-      [_hudBar.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-20],
+      [foot.topAnchor constraintEqualToAnchor:_hudLabel.bottomAnchor constant:14],
+      [foot.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:16],
+      [foot.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-16],
+      [foot.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-20],
     ]];
   }
   _pad.blocked = YES;
   _hudLabel.text = text;
   _hudBar.progress = 0;
+  _hudStop.hidden = !_buildingMods;
   if (!_hud.superview) {
     UIView* over = self.view.window ?: self.view;  // (over an open sheet too)
     [over addSubview:_hud];
@@ -2138,6 +2513,131 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
           message:check.ok ? @"Successfully applied Title Update 3. If the update file is in the app's documents, you may "
                              @"safely remove it - it is no longer needed."
                            : PSNS(check.error)];
+    });
+  });
+}
+
+// Looks for the overhauls' downloads, and builds what wasn't yet.
+- (void)findMods {
+  __weak PSLauncher* weakSelf = self;
+  PSScanMods(^(NSArray<PSFoundMod*>* found, NSArray<NSString*>* odd) {
+    PSLauncher* me = weakSelf;
+    if (!me || me->_buildingMods) return;
+    const BOOL same = [me->_found isEqualToArray:found] && [me->_odd isEqualToArray:odd];
+    me->_found = found, me->_odd = odd;
+    if (!same) [me buildPage:kTabGame];
+    if (!me->_iso.isUS || me->_copyingIso || me->_applyingTu || me->_hud.superview || [me.presentedViewController isKindOfClass:PSGame.class]) return;
+    NSMutableArray<PSFoundMod*>* todo = [NSMutableArray array];
+    for (NSInteger i = 0; i < kPSModCount; i++)
+      for (PSFoundMod* f in found) {
+        if (f.mod != PSMod(i) || PSModIsPassedOver(f.mark)) continue;
+        if (!me->_modErrors[f.mark] && !(PSBuiltModDir(f.mod) && [PSBuiltModMark(f.mod) isEqualToString:f.mark])) [todo addObject:f];
+        break;  // (of two downloads of one mod the first counts)
+      }
+    if (todo.count) [me buildMods:todo];
+  });
+}
+
+- (void)stopBuilding {
+  _stopBuilding = true;
+  _hudLabel.text = @"Stopping…";
+  _hudStop.hidden = YES;
+}
+
+- (void)importMod:(NSURL*)url {
+  if (!url) return;
+  if (!_iso.isUS) {
+    [self alert:@"Mod not installed" message:@"Load the game ISO first: a mod is installed from it and the mod's download."];
+    return;
+  }
+  [self showHud:[NSString stringWithFormat:@"Checking %@…", url.lastPathComponent]];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    const BOOL scoped = [url startAccessingSecurityScopedResource];
+    __block PSFoundMod* mod = nil;
+    __block NSString* why = nil;
+    NSError* e = nil;  // (coordinated: one that is only in iCloud comes down first)
+    [[[NSFileCoordinator alloc] initWithFilePresenter:nil] coordinateReadingItemAtURL:url
+                                                                              options:NSFileCoordinatorReadingWithoutChanges
+                                                                                error:&e
+                                                                           byAccessor:^(NSURL*) {
+                                                                             NSString* w = nil;
+                                                                             mod = PSIdentifyMod(url, &w);
+                                                                             why = w;
+                                                                           }];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!mod && !why) why = e.localizedDescription ?: @"it can't be read";
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self hideHud];
+      if (!mod) {
+        [self alert:@"Not a supported mod"
+            message:[NSString stringWithFormat:@"%@: %@.\n\nSupported are the downloads of Director's Cut, Project Reformed, Undercover Exposed, and Retextured "
+                                               @"Tri-City for Project Reformed.", url.lastPathComponent, why]];
+        return;
+      }
+      for (PSFoundMod* f in self->_found)  // (this one is wanted, not another in the folder)
+        if (f.mod == mod.mod && ![f.mark isEqualToString:mod.mark]) PSPassOverMod(f.mark, YES);
+      [self buildMods:@[ mod ]];
+    });
+  });
+}
+
+- (void)buildMods:(NSArray<PSFoundMod*>*)mods {
+  if (_buildingMods || _hud.superview) return;
+  _buildingMods = YES;
+  _stopBuilding = false;
+  if (!_modErrors) _modErrors = [NSMutableDictionary dictionary];
+  for (PSFoundMod* m in mods) {
+    PSPassOverMod(m.mark, NO);
+    [_modErrors removeObjectForKey:m.mark];
+  }
+  [self showHud:[NSString stringWithFormat:@"Installing %@…", PSModName(mods.firstObject.mod)]];
+  UIApplication.sharedApplication.idleTimerDisabled = YES;  // (the build stands still while the app isn't in front)
+  NSString* iso = PSNS(_iso.path);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSMutableArray<NSString*>* built = [NSMutableArray array];
+    NSMutableDictionary<NSString*, NSString*>* errors = [NSMutableDictionary dictionary];  // by mark
+    NSMutableArray<NSString*>* lines = [NSMutableArray array];
+    for (NSUInteger i = 0; i < mods.count; i++) {
+      PSFoundMod* m = mods[i];
+      if (self->_stopBuilding) {
+        PSPassOverMod(m.mark, YES);
+        continue;
+      }
+      NSString* title = [NSString stringWithFormat:@"Installing %@%@…", PSModName(m.mod),
+                                                   mods.count > 1 ? [NSString stringWithFormat:@" (%lu of %lu)", (unsigned long)i + 1, (unsigned long)mods.count] : @""];
+      auto shown = std::make_shared<std::atomic<int>>(-1);
+      NSString* err = PSBuildMod(m, iso, ^BOOL(double p) {
+        const int percent = int(p * 100);
+        if (shown->exchange(percent) != percent)
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_stopBuilding) return;
+            self->_hudLabel.text = [NSString stringWithFormat:@"%@ %d%%", title, percent];
+            self->_hudBar.progress = float(p);
+          });
+        return !self->_stopBuilding;
+      });
+      if (!err) {
+        [built addObject:PSModName(m.mod)];
+      } else if (err.length) {
+        errors[m.mark] = err;
+        [lines addObject:[NSString stringWithFormat:@"%@ wasn't installed: %@", PSModName(m.mod), err]];
+      } else {
+        PSPassOverMod(m.mark, YES);
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UIApplication.sharedApplication.idleTimerDisabled = NO;
+      self->_buildingMods = NO;
+      [self hideHud];
+      [self->_modErrors addEntriesFromDictionary:errors];
+      [self refresh];
+      if (!built.count && !lines.count) return;  // (stopped)
+      NSMutableArray<NSString*>* text = [NSMutableArray array];
+      if (built.count)
+        [text addObject:[NSString stringWithFormat:@"%@\n\nIt's in Settings, in the Game tab. The download isn't needed to play. A later version of the app may "
+                                                   @"need it once more.", [built componentsJoinedByString:@"\n"]]];
+      [text addObjectsFromArray:lines];
+      [self alert:built.count ? (built.count > 1 ? @"Mods installed" : @"Mod installed") : @"Mod not installed" message:[text componentsJoinedByString:@"\n\n"]];
     });
   });
 }

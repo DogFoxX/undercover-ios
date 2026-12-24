@@ -1,0 +1,31 @@
+// Project Reformed's engine sounds that cars of the 360 or of the mod use (.tmx): those only its new cars do, and the others.
+constexpr const char* kNewSounds[] = {
+    "car_211-engine-player", "car_211-exhaust-player", "car_316-engine", "car_316-exhaust", "car_318-engine", "car_318-exhaust",
+    "car_319-engine", "car_319-exhaust", "car_359-engine", "car_359-exhaust", "car_360-engine", "car_360-exhaust", "car_401-engine",
+    "car_401-exhaust", "car_443-engine", "car_443-exhaust",
+};
+constexpr const char* kSounds[] = {
+    "car_064-engine-player", "car_114-engine", "car_114-exhaust", "car_200-engine", "car_200-exhaust", "car_201-engine",
+    "car_201-exhaust", "car_301-engine", "car_301-exhaust", "car_303-engine", "car_303-exhaust", "car_304-engine", "car_304-exhaust",
+    "car_305-engine", "car_305-exhaust", "car_306-engine", "car_306-exhaust", "car_307-engine", "car_307-exhaust", "car_320-engine",
+    "car_320-exhaust", "car_323-engine", "car_323-exhaust", "car_324-engine", "car_324-exhaust", "car_325-engine", "car_325-exhaust",
+    "car_327-engine", "car_327-exhaust", "car_328-engine", "car_328-exhaust", "car_329-engine", "car_329-exhaust", "car_331-engine",
+    "car_331-exhaust", "car_333-engine", "car_333-exhaust", "car_334-engine", "car_334-exhaust", "car_336-engine", "car_337-engine",
+    "car_337-exhaust", "car_338-engine", "car_338-exhaust", "car_339-engine", "car_339-exhaust", "car_340-engine", "car_340-exhaust",
+    "car_341-engine", "car_341-exhaust", "car_342-engine", "car_342-exhaust", "car_343-engine", "car_343-exhaust", "car_344-engine",
+    "car_344-exhaust", "car_345-engine", "car_345-exhaust", "car_349-engine", "car_349-exhaust", "car_350-engine", "car_350-exhaust",
+    "car_351-engine", "car_351-exhaust", "car_352-engine", "car_352-exhaust", "car_353-engine", "car_353-exhaust", "car_355-engine",
+    "car_355-exhaust", "car_358-engine", "car_358-exhaust", "car_361-engine", "car_361-exhaust", "car_362-engine", "car_362-exhaust",
+    "car_363-exhaust", "car_364-engine", "car_364-exhaust", "car_366-engine", "car_366-exhaust", "car_367-engine", "car_367-exhaust",
+    "car_368-engine", "car_368-exhaust", "car_370-engine", "car_370-exhaust", "car_372-engine", "car_372-exhaust", "car_374-engine",
+    "car_374-exhaust", "car_375-exhaust", "car_376-engine", "car_376-exhaust", "car_377-engine", "car_377-exhaust", "car_378-engine",
+    "car_378-exhaust", "car_379-engine", "car_379-exhaust", "car_380-engine", "car_380-exhaust", "car_381-engine", "car_381-exhaust",
+    "car_382-engine", "car_382-exhaust", "car_383-engine", "car_383-exhaust", "car_384-engine", "car_384-exhaust", "car_385-engine",
+    "car_385-exhaust", "car_386-engine", "car_386-exhaust", "car_387-engine", "car_387-exhaust", "car_388-engine", "car_388-exhaust",
+    "car_389-engine", "car_389-exhaust", "car_390-exhaust", "car_391-engine", "car_391-exhaust", "car_392-engine", "car_392-exhaust",
+    "car_393-engine", "car_393-exhaust", "car_394-engine", "car_394-exhaust", "car_395-engine", "car_395-exhaust", "car_396-engine",
+    "car_396-exhaust", "car_397-engine", "car_397-exhaust", "car_398-engine", "car_398-exhaust", "car_399-engine", "car_399-exhaust",
+    "car_414-exhaust", "car_424-engine", "car_424-exhaust", "car_430-engine", "car_430-exhaust", "car_431-engine", "car_431-exhaust",
+    "car_444-engine", "car_444-exhaust", "car_445-engine", "car_445-exhaust", "car_455-engine", "car_455-exhaust", "car_456-engine",
+    "car_456-exhaust", "car_457-engine", "car_457-exhaust",
+};

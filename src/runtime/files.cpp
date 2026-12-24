@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -134,6 +135,112 @@ bool ShouldSkipMovie(std::string name) {
   return false;
 }
 
+// ---- a mod's own files ----
+// The overhauls' cars and sounds (src/modbuild, FilePack): read in place of the disc's, by name.
+// Pack: "PSFP", version, count, 0; then for each file its name (48, lower case, backslashes), offset, size.
+struct ModFile {
+  std::string pack;
+  uint64_t at = 0, size = 0;
+};
+std::map<std::string, ModFile> g_modFiles;  // (filled before the game starts)
+
+const ModFile* FindModFile(const std::string& path) {
+  if (g_modFiles.empty()) return nullptr;
+  std::string low = Lower(path);
+  std::replace(low.begin(), low.end(), '/', '\\');
+  size_t at = low.find(':');
+  if (at == std::string::npos) return nullptr;
+  at++;
+  while (at < low.size() && low[at] == '\\') at++;
+  if (ShouldSkipMovie(low.substr(low.find_last_of('\\') + 1))) return nullptr;
+  auto it = g_modFiles.find(low.substr(at));
+  return it == g_modFiles.end() ? nullptr : &it->second;
+}
+
+// Undercover Exposed's world and songs are parts of large files the game reads piece by piece from its archives (NFS\\NNxxx.BIN).
+// Its pieces lie over an archive's start, or behind its end; the lists that say where a piece is come with them (src/modbuild:
+// world.cpp, music.cpp, WithPacks).
+struct Over {
+  const char* name;     // of the mod's file
+  const char* archive;  // lower case
+  uint64_t at;
+  uint32_t file;  // hash of the game's file it belongs to: that has its end now, 0: none has
+  bool moved;     // that file is ours altogether
+  const char* instead = nullptr;  // the name's other version
+};
+constexpr Over kOver[] = {
+    {"world\\sections", "02tracks.bin", 0x33100000, 2476993709u, false},  // STREAML8R_MW2.BUN
+    {"world\\list", "01tracks.bin", 0, 0, false},                        // L8R_MW2.BUN, first in it
+    {"world\\global", "00global.bin", 0x20000000, 1284741942u, true, "world\\global exient"},  // GLOBALB.LZC
+    {"sound\\pfdata\\nfs09rc.mpf", "05sound.bin", 0x10000000, 3880099174u, true},
+    {"music\\head", "06sound.bin", 0, 0, false},                         // NFS09RC.MUS, all of it
+    {"music\\tail", "06sound.bin", 315817984, 3880099352u, false},
+};
+struct Placed {
+  const Over* over;
+  const ModFile* file;
+};
+std::vector<Placed> g_placed;  // (filled with g_modFiles)
+struct PackReader {  // the packs those are in, kept open
+  std::string path;
+  FILE* f;
+};
+std::vector<PackReader> g_readers;
+std::mutex g_readerMu;
+
+size_t ReadPlaced(const ModFile& m, uint64_t off, void* dst, size_t len) {
+  if (off >= m.size) return 0;
+  len = size_t(std::min<uint64_t>(len, m.size - off));
+  std::lock_guard<std::mutex> l(g_readerMu);
+  auto r = std::find_if(g_readers.begin(), g_readers.end(), [&](const PackReader& x) { return x.path == m.pack; });
+  if (r == g_readers.end()) {
+#ifdef _WIN32
+    FILE* f = _wfopen(fs::u8path(m.pack).wstring().c_str(), L"rb");
+#else
+    FILE* f = fopen(m.pack.c_str(), "rb");
+#endif
+    g_readers.push_back({m.pack, f}), r = g_readers.end() - 1;
+  }
+  if (!r->f) return 0;
+#ifdef _WIN32
+  _fseeki64(r->f, int64_t(m.at + off), SEEK_SET);
+#else
+  fseeko(r->f, off_t(m.at + off), SEEK_SET);
+#endif
+  return fread(dst, 1, len, r->f);
+}
+uint64_t PlacedEnd(const std::string& archive, uint64_t size) {
+  for (const Placed& p : g_placed)
+    if (archive == p.over->archive) size = std::max(size, p.over->at + p.file->size);
+  return size;
+}
+
+// The game reads a file of its archive with the length in its own list (ZDIR.BIN, or one of a download pack's: name's hash,
+// archive, place, ..., length, sum; little-endian): there a mod's file gets the length it has.
+void GiveModSizes(uint8_t* list, uint64_t at, size_t n) {
+  std::map<uint32_t, uint32_t> sizes;
+  for (const auto& [name, m] : g_modFiles) {
+    uint32_t h = 0xFFFFFFFF;
+    for (char c : name) h = h * 33 + uint8_t(c >= 'a' && c <= 'z' ? c - 32 : c);
+    sizes[h] = uint32_t(m.size);
+  }
+  int done = 0;
+  for (size_t o = size_t((24 - at % 24) % 24); o + 24 <= n; o += 24) {
+    uint32_t h;
+    memcpy(&h, list + o, 4);
+    if (auto it = sizes.find(h); it != sizes.end()) memcpy(list + o + 16, &it->second, 4), done++;
+    for (const Placed& p : g_placed) {
+      if (p.over->file != h) continue;
+      const uint32_t sector = uint32_t(p.over->at / 2048), size = uint32_t(p.file->size), end = uint32_t(p.over->at + p.file->size);
+      const uint32_t to[4] = {uint32_t(atoi(p.over->archive)), sector, sector, size};
+      if (p.over->moved) memcpy(list + o + 4, to, 16);
+      else memcpy(list + o + 16, &end, 4);
+      done++;
+    }
+  }
+  PS_LOG("file", "mod files: %d are the disc's too", done);
+}
+
 std::string BaseName(const std::string& path) { return path.substr(path.find_last_of("\\/") + 1); }
 
 // ---- open files ----
@@ -145,6 +252,7 @@ struct OpenFile : HandleData {
   int pkgIndex = -1;
   std::string hostPath;
   FILE* f = nullptr;
+  const ModFile* mod = nullptr;  // a part of a mod's pack
   uint64_t pos = 0;
   std::mutex mu;
   // directory enumeration
@@ -155,7 +263,8 @@ struct OpenFile : HandleData {
     if (f) fclose(f);
   }
   uint64_t Size() {
-    if (iso) return entry.size;
+    if (iso) return g_placed.empty() ? entry.size : PlacedEnd(Lower(BaseName(guestPath)), entry.size);
+    if (mod) return mod->size;
     if (dir) return 0;
     if (pkg) return pkg->entry(pkgIndex).size;
     std::error_code ec;
@@ -173,11 +282,32 @@ std::shared_ptr<OpenFile> GetFile(uint32_t handle) {
 
 size_t ReadAt(OpenFile& f, uint64_t off, void* dst, size_t len) {
   if (f.iso) {
+    if (!g_placed.empty()) {
+      const std::string name = Lower(BaseName(f.guestPath));
+      for (const Placed& p : g_placed)
+        if (name == p.over->archive && p.over->at && off + len > p.over->at) {
+          // (a read never runs from the disc's part into ours: whole sectors lie between)
+          return off < p.over->at ? 0 : ReadPlaced(*p.file, off - p.over->at, dst, len);
+        }
+      size_t n;
+      {
+        std::lock_guard<std::mutex> l(g_isoMu);
+        n = g_iso->Read(f.entry, off, dst, len);
+      }
+      for (const Placed& p : g_placed)
+        if (name == p.over->archive && !p.over->at && off < p.file->size) ReadPlaced(*p.file, off, dst, size_t(std::min<uint64_t>(n, p.file->size - off)));
+      return n;
+    }
     std::lock_guard<std::mutex> l(g_isoMu);
     return g_iso->Read(f.entry, off, dst, len);
   }
   if (f.pkg) return f.pkg->Read(f.pkgIndex, off, dst, len);
   if (!f.f) return 0;
+  if (f.mod) {
+    if (off >= f.mod->size) return 0;
+    len = size_t(std::min<uint64_t>(len, f.mod->size - off));
+    off += f.mod->at;
+  }
 #ifdef _WIN32
   _fseeki64(f.f, (int64_t)off, SEEK_SET);
 #else
@@ -234,7 +364,17 @@ uint32_t OpenPath(const std::string& path, uint32_t disposition, uint32_t option
   auto f = std::make_shared<OpenFile>();
   f->guestPath = path;
   while (!f->guestPath.empty() && f->guestPath.back() == '\\') f->guestPath.pop_back();
-  if (r.iso) {
+  if (const ModFile* m = write || disposition != 1 ? nullptr : FindModFile(path)) {
+    f->hostPath = m->pack;
+    f->mod = m;
+#ifdef _WIN32
+    f->f = _wfopen(fs::u8path(m->pack).wstring().c_str(), L"rb");
+#else
+    f->f = fopen(m->pack.c_str(), "rb");
+#endif
+    if (!f->f) return STATUS_OBJECT_NAME_NOT_FOUND;
+    *info = 1;
+  } else if (r.iso) {
     if (disposition == 2) return STATUS_ACCESS_DENIED;
     if (ShouldSkipMovie(BaseName(r.sub))) {
       PS_LOG("file", "open '%s': skipped movie (reported as not found)", path.c_str());
@@ -332,6 +472,53 @@ void FilesReset() {
   g_iso.reset();
 }
 
+void SetModFiles(const std::vector<std::string>& packs, const std::vector<std::string>& without) {
+  g_modFiles.clear(), g_placed.clear();
+  {
+    std::lock_guard<std::mutex> l(g_readerMu);
+    for (PackReader& r : g_readers)
+      if (r.f) fclose(r.f);
+    g_readers.clear();
+  }
+  for (const std::string& pack : packs) {
+    std::ifstream in(fs::u8path(pack), std::ios::binary);
+    uint32_t h[4] = {};
+    in.read(reinterpret_cast<char*>(h), sizeof h);
+    if (!in || h[0] != 0x50465350 || h[1] != 1 || h[2] > 4096) {
+      PS_LOG("file", "mod files: can't read %s", pack.c_str());
+      continue;
+    }
+    struct Entry {
+      char name[48];
+      uint64_t at, size;
+    };
+    std::vector<Entry> list(h[2]);
+    in.read(reinterpret_cast<char*>(list.data()), std::streamsize(list.size() * sizeof(Entry)));
+    if (!in) continue;
+    for (Entry& e : list) {
+      e.name[47] = 0;
+      g_modFiles[e.name] = {pack, e.at, e.size};
+    }
+    PS_LOG("file", "mod files: %zu from %s", list.size(), pack.c_str());
+  }
+  for (const std::string& name : without) g_modFiles.erase(name);
+  for (const Over& o : kOver) {
+    auto it = g_modFiles.find(o.name);
+    if (it == g_modFiles.end() && o.instead) it = g_modFiles.find(o.instead);
+    if (it != g_modFiles.end()) g_placed.push_back({&o, &it->second});
+  }
+}
+std::vector<uint8_t> ReadModFile(const std::string& name, size_t most, uint64_t* size) {
+  const auto it = g_modFiles.find(name);
+  if (it == g_modFiles.end()) return {};
+  if (size) *size = it->second.size;
+  std::vector<uint8_t> data(size_t(std::min<uint64_t>(it->second.size, most)));
+  std::ifstream in(fs::u8path(it->second.pack), std::ios::binary);
+  in.seekg(std::streamoff(it->second.at));
+  in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()));
+  if (!in) data.clear();
+  return data;
+}
 void MountHostDrive(const std::string& drive, const std::string& dir) {
   std::lock_guard<std::mutex> l(g_mountMu);
   g_mounts[Lower(drive)] = {false, dir, nullptr};
@@ -448,6 +635,7 @@ GUEST_IMPORT(NtReadFile) {
   }
   WatchHostWrite(ARG(8), ARG(9));  // (a read() into a watched page can't fault: opened first)
   size_t n = ReadAt(*f, off, Host(ARG(8)), ARG(9));
+  if (!g_modFiles.empty() && Lower(BaseName(f->guestPath)).compare(0, 4, "zdir") == 0) GiveModSizes(Host(ARG(8)), off, n);
   RecordRead(*f, off, ARG(9), (uint32_t)n, ARG(8));
   f->pos = off + n;
   CompleteAsync(ctx, ARG(4), ARG(7), STATUS_SUCCESS, (uint32_t)n);
@@ -612,7 +800,9 @@ GUEST_IMPORT(NtQueryFullAttributesFile) {
   ObjectPath(ARG(3), &path);
   Resolved r = Resolve(path);
   if (!r.ok) RT_RETURN(STATUS_OBJECT_PATH_NOT_FOUND);
-  if (r.iso) {
+  if (const ModFile* m = FindModFile(path)) {
+    WriteNetworkOpenInfo(ARG(4), m->size, false);
+  } else if (r.iso) {
     ps::XdvdfsImage::Entry e;
     std::lock_guard<std::mutex> l(g_isoMu);
     if (!g_iso->Find(r.sub, &e) || (!e.isDir() && ShouldSkipMovie(BaseName(r.sub))))

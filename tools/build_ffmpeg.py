@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Build the slice of FFmpeg the XMA audio decoder needs, as a static library.
+"""Build the slice of FFmpeg the app needs, as a static library: the XMA decoder for the game's sounds, and the MP3
+decoder for those of the mods (src/modbuild/sounds.cpp).
 
   python tools/build_ffmpeg.py --target ios   # -> out/ffmpeg/ios/libffxma.a
   python tools/build_ffmpeg.py --target win   # -> out/ffmpeg/win/ffxma.lib
 
 Source: the FFmpeg clone of toolchain.yml (FFmpeg n9.1, LGPL 2.1+). FFmpeg's own configure runs
-once per target (in Git Bash) with every component disabled except the xma1 and
-xma2 decoders, to produce config.h. There is no make on this machine, so this
+once per target (in Git Bash) with every component disabled except the xma1, xma2
+and mp3 decoders, to produce config.h. There is no make on this machine, so this
 script reads the object lists from FFmpeg's Makefiles, keeps the ones the
 configuration enables, and compiles them with our LLVM.
 
@@ -28,7 +29,7 @@ SRC = LLVM = SDK = BASH = None
 TC = None
 LIBS = ("libavutil", "libavcodec")
 
-COMMON_FLAGS = ["--disable-everything", "--enable-decoder=xma1,xma2", "--disable-programs", "--disable-doc",
+COMMON_FLAGS = ["--disable-everything", "--enable-decoder=xma1,xma2,mp3float", "--disable-programs", "--disable-doc",
                 "--disable-network", "--disable-avdevice", "--disable-avformat", "--disable-swscale",
                 "--disable-swresample", "--disable-avfilter", "--disable-asm", "--disable-autodetect",
                 "--disable-debug", "--enable-static", "--disable-shared", "--pkg-config=true"]
@@ -182,8 +183,14 @@ def main():
     SDK = TC.sdk if a.target == "ios" else None
     build = os.path.join(ROOT, "out", "ffmpeg", a.target)
     os.makedirs(build, exist_ok=True)
-    if a.reconfigure or not os.path.exists(os.path.join(build, "config.h")):
+    objdir, made = os.path.join(build, "obj"), os.path.join(build, "configured.txt")
+    os.makedirs(objdir, exist_ok=True)
+    if a.reconfigure or not os.path.exists(made) or open(made).read() != " ".join(COMMON_FLAGS):
+        for f in os.listdir(objdir):  # compiled for another configuration
+            os.remove(os.path.join(objdir, f))
         configure(a.target, build)
+        with open(made, "w") as f:
+            f.write(" ".join(COMMON_FLAGS))
     ver = os.path.join(build, "libavutil", "ffversion.h")  # made by make in a normal build
     if not os.path.exists(ver):
         os.makedirs(os.path.dirname(ver), exist_ok=True)
@@ -195,8 +202,6 @@ def main():
     flags = cflags(build, a.target)
     e = vc_env() if a.target == "win" else dict(os.environ)
     cc = os.path.join(LLVM, "clang-cl.exe" if a.target == "win" else "clang.exe")
-    objdir = os.path.join(build, "obj")
-    os.makedirs(objdir, exist_ok=True)
     jobs, objs = [], []
     for lib, src in srcs:
         obj = os.path.join(objdir, lib + "_" + os.path.basename(src)[:-2] + (".obj" if a.target == "win" else ".o"))

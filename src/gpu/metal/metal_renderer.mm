@@ -13,12 +13,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <optional>
 
 #include "../phases.h"
 #include "../../runtime/watch.h"
@@ -38,13 +41,20 @@
 #include "../frame_pacer.h"
 #include "../gpu.h"
 #include "../index_convert.h"
+#include "../looks.h"
 #include "../mip_tail.h"
 #include "../msl.h"
 #include "../pipeline_record.h"
 #include "../resolve_part.h"
+#include "../shadow_cull.h"
 #include "../texture.h"
 
+// (of the Objective-C runtime, in no public header: a pool that outlives a block)
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+
 namespace gpu {
+namespace looks = ps::looks;
 namespace {
 
 std::atomic<uint64_t> g_frames{0};
@@ -59,6 +69,9 @@ std::atomic<uint32_t> g_liveAniso{0}, g_livePacing{0};  // (pacing: 8 | buffer |
 std::atomic<uint64_t> g_liveUpscaling{0};  // (the resolution scale's bits | MetalFX << 32 | 1 << 33)
 std::atomic<uint32_t> g_liveMips{0};  // (Extended Mipmaps: 1 off, 2 on)
 std::atomic<float> g_liveShadow{0}, g_liveReflection{0};  // (their scales)
+std::mutex g_liveLookMu;
+std::optional<std::pair<std::string, std::string>> g_liveLook;  // name, colour table
+std::atomic<bool> g_liveLookSet{false};
 struct PaceCounters {
   std::atomic<uint64_t> even{0}, longer{0}, shorter{0}, held{0}, late{0}, early{0}, latencyUs{0}, latencyFrames{0};
   std::atomic<uint64_t> inputUs{0}, inputFrames{0};
@@ -76,11 +89,13 @@ std::atomic<uint64_t> g_gpuBusyUs{0}, g_gpuWaitUs{0};
 // to see what grows when the frame rate drops in an unchanging scene.
 struct WorkCounters {
   std::atomic<uint64_t> commits{0}, syncs{0}, texSyncs{0}, uploadSyncs{0}, passes{0}, resolves{0}, draws{0};
-  std::atomic<uint64_t> depthKept{0}, depthUnstored{0};    // (edram_targets.h)
+  std::atomic<uint64_t> depthKept{0}, depthUnstored{0}, colorKept{0};    // (edram_targets.h)
   std::atomic<uint64_t> clearsLoaded{0}, clearsDrawn{0}, clearPasses{0};  // (edram_targets.h)
   std::atomic<uint64_t> texUploads{0}, texUploadBytes{0}, presentUs{0}, presentBesideUs{0}, signals{0}, heldSignals{0}, handedOver{0},
       resolvedInPass{0}, inPassUnused{0}, colourUnstored{0}, racePasses{0};
   std::atomic<uint64_t> indexedDraws{0}, indexConverts{0}, indexBytes{0};
+  std::atomic<uint64_t> shadowsInPlace{0}, shadowBreaks{0}, shadowCopies{0};  // (ShadowPlan)
+  std::atomic<uint64_t> worldDraws{0}, worldLeftOut{0}, worldIndices{0}, worldDrawn{0}, worldUnjudged{0};  // (shadow_cull.h)
   std::atomic<uint64_t> probeNs{0}, probes{0};
   std::atomic<uint64_t> constUploads{0}, texSlotHits{0}, texSlotLookups{0}, texBindsSkipped{0};
   std::atomic<uint64_t> alreadyBoundCacheHits{0};
@@ -661,6 +676,47 @@ struct CubeEntry {
   uint64_t checkedFrame = 0, checkedGen = 0, lastUsed = 0;
 };
 
+// The shadow maps drawn straight into their places. The game draws three maps, one after another, on one
+// EDRAM surface, and copies each into its part of one 3072x1024 texture. Once two frames in a row did
+// that the same way, the next frame draws them all into a new texture of that size, in one pass, and that
+// texture becomes the copies' destination: no copies. The old one is the spare for the next frame. If the
+// game does anything else, what was drawn is copied to where it would have been, and it is done as before.
+struct ShadowPlan {
+  struct Part {
+    uint32_t base = 0, col = 0, row = 0;  // the copy's destination, and where that is in the texture
+    bool operator==(const Part& o) const { return base == o.base && col == o.col && row == o.row; }
+  };
+  struct Shape {
+    uint32_t key = 0, destWidth = 0, destHeight = 0, format = 0;  // the texture
+    uint32_t width = 0, height = 0, tile = 0, pitch = 0;          // each map, and its surface
+    bool operator==(const Shape& o) const { return !memcmp(this, &o, sizeof o); }
+  };
+  bool able = false;  // the GPU gives shaders a depth texture as it gives them the copies (TestDepthReads)
+  bool between = false;  // also where it is read between texels (a linear filter)
+  bool on = false;    // the next frame's maps go into place
+  Shape shape, seenShape;
+  std::vector<Part> parts, seen, before;  // the plan's; this frame's copies; the last frame's
+  bool seenOdd = false;                   // this frame had one that doesn't fit the others
+  uint32_t draws = 0;                     // into the surface since its last copy
+  uint32_t breaks = 0, steady = 0;        // times given up; frames in place since (after 600 it starts from 0)
+  id<MTLTexture> next = nil;  // drawn into
+  // The frame at hand
+  bool begun = false;     // a pass has been made on `next` (cleared as it began, to `clear`)
+  bool drawing = false;   // a map is being drawn: parts[at]
+  bool owesClear = false;  // and its surface was to be cleared first, to `mapClear`
+  uint32_t at = 0;
+  RenderTarget* target = nullptr;
+  float clear = 1, mapClear = 1;
+  uint32_t stencil = 0, mapStencil = 0;
+  bool last = false;  // the pass that ends now was the last: nothing reads its stencil again
+};
+// What runtime/watch.h gives ShadowCull.
+struct WriteWatch {
+  static uint64_t Seq() { return rt::WatchSeq(); }
+  static bool Protect(uint32_t a, uint32_t bytes) { return rt::WatchProtect(a, bytes); }
+  static bool Unchanged(uint32_t a, uint32_t bytes, uint64_t seq) { return rt::WatchUnchanged(a, bytes, seq); }
+};
+
 struct PixelVariant {
   id<MTLFunction> fn;
   std::vector<MslTexture> textures;
@@ -857,6 +913,7 @@ class MetalRenderer final : public Renderer {
     g_liveUpscaling = 0;
     g_liveMips = 0;
     g_liveShadow = g_liveReflection = 0;
+    g_liveLookSet = false;
     PS_LOG("metal", "extended mipmaps %s", extendMips_ ? "on" : "off");
     LogSizes();
     bc_ = NO;
@@ -893,6 +950,7 @@ class MetalRenderer final : public Renderer {
         aa_ = AntiAliasing::kOff;
       }
     }
+    SetUpLook(o);
     if (getenv("PS_GPU_DIAGNOSTICS")) {
       err = nil;
       MTLCompileOptions* po = [MTLCompileOptions new];
@@ -914,6 +972,7 @@ class MetalRenderer final : public Renderer {
     for (auto& w : windows_)
       if (!w.buf) PS_LOG("metal", "could not wrap guest memory at +%08X", w.base);
     NewCommandBuffer();
+    TestDepthReads();
   }
 
   // ------------------------------------------------------------ interface
@@ -1076,6 +1135,7 @@ class MetalRenderer final : public Renderer {
   void Swap(const SwapInfo& s) override {
     PhaseTimer pt(kPhaseSwap);
     ReleaseDepthCopy();
+    ShadowFrameEnds();
     EndEncoder();
     NextCommand();
     ApplyLiveSettings();
@@ -1131,13 +1191,18 @@ class MetalRenderer final : public Renderer {
       if (aaLib_ && (aa_ == AntiAliasing::kFxaa || aa_ == AntiAliasing::kSmaa || aa_ == AntiAliasing::kTaa)) {
         if (id<MTLTexture> shown = DisplayView(src, swizzle)) {
           const double ox = std::round(view.originX), oy = std::round(view.originY);
-          direct = !fx_ && aa_ == AntiAliasing::kFxaa && std::abs(vw - double(src.width)) < 0.01 && std::abs(vh - double(src.height)) < 0.01 &&
+          direct = !fx_ && !lookLib_ && aa_ == AntiAliasing::kFxaa && std::abs(vw - double(src.width)) < 0.01 && std::abs(vh - double(src.height)) < 0.01 &&
                    std::abs(view.originX - ox) < 0.01 && std::abs(view.originY - oy) < 0.01;
           if (direct) view = {ox, oy, double(src.width), double(src.height), 0, 1};
           src = direct ? shown : PostProcess(shown);
           swizzle = 0x88;  // (applied)
         }
       }
+      if (lookLib_)
+        if (id<MTLTexture> shown = ApplyLook(src, swizzle, float(vw / vh), s.seconds)) {
+          src = shown;
+          swizzle = 0x88;
+        }
       // (after anti-aliasing: the scaler sharpens edges, it doesn't smooth them.
       // Only frames the GPU drew. Without FXAA or SMAA, red and blue are still in
       // their stored order; the present pass puts them right)
@@ -1244,6 +1309,16 @@ class MetalRenderer final : public Renderer {
       dropped_[0] = dropped_[1] = dropped_[2] = wraps_ = 0;
       EvictTextures();
     }
+    RenewPool();
+  }
+
+  // What Metal hands out autoreleased (encoders, pass descriptors, drawables) is freed with the thread's pool, and
+  // the game's gpu thread, which draws all this, has none of its own: until 0.1.1 all of it stayed until the thread
+  // ended, ~0.7 MiB a second. One pool a frame, renewed here: nothing autoreleased is used past a frame's end.
+  static void RenewPool() {
+    static thread_local void* pool = nullptr;
+    if (pool) objc_autoreleasePoolPop(pool);
+    pool = objc_autoreleasePoolPush();
   }
 
  private:
@@ -1270,6 +1345,20 @@ class MetalRenderer final : public Renderer {
       if (reflection > 0) reflectionScale_ = reflection;
       ResizeDrawn();
       LogSizes();
+    }
+    if (g_liveLookSet.exchange(false)) {
+      std::optional<std::pair<std::string, std::string>> want;
+      {
+        std::lock_guard<std::mutex> l(g_liveLookMu);
+        want.swap(g_liveLook);
+      }
+      if (want && want->first != (lookLib_ ? look_.name : std::string())) {
+        ClearLook();
+        MetalOptions o;
+        o.look = want->first, o.lookTable = want->second;
+        SetUpLook(o);
+        if (o.look.empty()) PS_LOG("metal", "look off (in game)");
+      }
     }
     int32_t aa = g_liveAa.exchange(-1);
     if (aa >= 0 && UsedAa(AntiAliasing(aa)) != aa_) {
@@ -1337,6 +1426,7 @@ class MetalRenderer final : public Renderer {
   }
   // Every target and resolve whose size isn't what the scales make it now.
   void ResizeDrawn() {
+    ShadowsToColour("their size changes");  // (a depth texture isn't carried over, below)
     auto fit = [&](id<MTLTexture> t, uint32_t width, uint32_t height) {
       const uint32_t w = std::max(SX(width), 1u), h = std::max(SY(height), 1u);
       return t.width == w && t.height == h ? t : Resized(t, w, h);
@@ -1427,7 +1517,7 @@ class MetalRenderer final : public Renderer {
       if (passDepth_) {
         MTLStoreAction action = passDepth_ == fullyClearedNext ? MTLStoreActionDontCare : MTLStoreActionStore;
         [encoder_ setDepthStoreAction:action];
-        [encoder_ setStencilStoreAction:action];
+        [encoder_ setStencilStoreAction:shadow_.last && passDepth_ == shadow_.next ? MTLStoreActionDontCare : action];
       }
       [encoder_ endEncoding];
     }
@@ -1725,6 +1815,171 @@ class MetalRenderer final : public Renderer {
       PostPass(out, "smaa_blend_ps", frame, weights, nullptr, 0, false);
     }
     return out;
+  }
+
+  // ------------------------------------------------------------ ReShade presets (looks.h)
+  void ClearLook() {  // (command buffers under way keep what they use)
+    look_ = {}, lookLib_ = nil, lookTable_ = nil;
+    lookPipes_.clear(), lookTex_.clear();
+    for (LookTex& t : lookFrame_) t = {};
+    lookW_ = lookH_ = 0, lookFirst_ = true, lookClock_ = 0;
+  }
+  void SetUpLook(const MetalOptions& o) {
+    if (o.look.empty() || !util_) return;
+    for (looks::Look& l : looks::MakeLooks())
+      if (l.name == o.look) look_ = std::move(l);
+    if (look_.name.empty()) {
+      PS_LOG("metal", "look %s: not known", o.look.c_str());
+      return;
+    }
+    const double t0 = CACurrentMediaTime();
+    lookNone_ = LookTexture(MTLPixelFormatR32Float, 1, 1, 1);
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = lookNone_;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    [cb commit];
+    if (look_.lut) {
+      constexpr size_t kBytes = 1024 * 32 * 4;
+      NSData* d = [NSData dataWithContentsOfFile:@(o.lookTable.c_str())];
+      if (d.length != kBytes) {
+        PS_LOG("metal", "look %s: no colour table (%s), off", look_.name.c_str(), o.lookTable.c_str());
+        return;
+      }
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1024 height:32 mipmapped:NO];
+      td.storageMode = MTLStorageModeShared;
+      lookTable_ = [dev_ newTextureWithDescriptor:td];
+      [lookTable_ replaceRegion:MTLRegionMake2D(0, 0, 1024, 32) mipmapLevel:0 withBytes:d.bytes bytesPerRow:4096];
+    }
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev_ newLibraryWithSource:@(looks::Msl(look_, dev_.supports32BitFloatFiltering).c_str())
+                                            options:[MTLCompileOptions new]
+                                              error:&err];
+    if (!lib) {
+      PS_LOG("metal", "look %s: shaders failed, off: %s", look_.name.c_str(), err.localizedDescription.UTF8String);
+      return;
+    }
+    for (const looks::Pass& p : look_.passes) {  // (all of them now, not while driving)
+      const MTLPixelFormat pf = LookFormat(p.out);
+      if (!LookPipeline(lib, p.shader, pf)) return;
+    }
+    lookLib_ = lib;
+    PS_LOG("metal", "look %s: %zu passes, ready in %.0f ms%s", look_.name.c_str(), look_.passes.size(), (CACurrentMediaTime() - t0) * 1000,
+           dev_.supports32BitFloatFiltering ? "" : " (depth isn't filtered)");
+  }
+  id<MTLTexture> LookTexture(MTLPixelFormat pf, NSUInteger w, NSUInteger h, NSUInteger mips) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+    d.mipmapLevelCount = mips;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    return [dev_ newTextureWithDescriptor:d];
+  }
+  static MTLPixelFormat LookFormat(looks::Format f) {
+    switch (f) {
+      case looks::Format::kRgba8: return MTLPixelFormatRGBA8Unorm;
+      case looks::Format::kR8: return MTLPixelFormatR8Unorm;
+      case looks::Format::kRgba16F: return MTLPixelFormatRGBA16Float;
+      case looks::Format::kR16F: return MTLPixelFormatR16Float;
+      case looks::Format::kR32F: return MTLPixelFormatR32Float;
+    }
+    return MTLPixelFormatRGBA8Unorm;
+  }
+  MTLPixelFormat LookFormat(const std::string& out) const {
+    if (out == "frame:s") return MTLPixelFormatRGBA8Unorm_sRGB;
+    for (const looks::Texture& t : look_.textures)
+      if (out == t.name) return LookFormat(t.format);
+    return MTLPixelFormatRGBA8Unorm;
+  }
+  id<MTLRenderPipelineState> LookPipeline(id<MTLLibrary> lib, const char* shader, MTLPixelFormat pf) {
+    const std::string name = std::string("look_") + shader;
+    const uint64_t key = Mix(Fnv(name.data(), name.size()), pf);
+    auto it = lookPipes_.find(key);
+    if (it != lookPipes_.end()) return it->second;
+    MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [util_ newFunctionWithName:@"util_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@(name.c_str())];
+    d.colorAttachments[0].pixelFormat = pf;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> p = d.fragmentFunction ? [dev_ newRenderPipelineStateWithDescriptor:d error:&err] : nil;
+    if (!p) PS_LOG("metal", "look pipeline %s failed: %s", name.c_str(), err ? err.localizedDescription.UTF8String : "no function");
+    return lookPipes_[key] = p;
+  }
+  // A texture of the look, and its other one if it is kept from frame to frame.
+  struct LookTex {
+    id<MTLTexture> tex, linear, other;
+  };
+  static id<MTLTexture> LinearView(id<MTLTexture> t) { return [t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB]; }
+  // The finished frame (as `swizzle` shows it) with the preset over it, at its drawn size: RGBA, in display order.
+  id<MTLTexture> ApplyLook(id<MTLTexture> src, uint32_t swizzle, float aspect, double seconds) {
+    const NSUInteger w = src.width, h = src.height;
+    if (w != lookW_ || h != lookH_ || std::abs(aspect - lookAspect_) > 0.001f) {
+      // (videos and what the game draws can have different sizes: the frame's eye starts again then)
+      lookW_ = w, lookH_ = h, lookAspect_ = aspect;
+      lookTex_.clear();
+      lookFirst_ = true;
+      for (const looks::Texture& t : look_.textures) {
+        uint32_t tw, th;
+        looks::TextureSize(t, uint32_t(w), uint32_t(h), aspect, tw, th);
+        LookTex& e = lookTex_[t.name];
+        e.tex = LookTexture(LookFormat(t.format), tw, th, t.mips);
+        if (t.kept) e.other = LookTexture(LookFormat(t.format), tw, th, t.mips);
+      }
+      for (int i = 0; i < 2; i++) {
+        lookFrame_[i].tex = LookTexture(MTLPixelFormatRGBA8Unorm, w, h, 1);
+        lookFrame_[i].linear = LinearView(lookFrame_[i].tex);
+      }
+      PS_LOG("metal", "look %s: for %lux%lu, shown %.3f:1", look_.name.c_str(), (unsigned long)w, (unsigned long)h, aspect);
+    }
+    // The 3D view's depth, if this frame has one.
+    id<MTLTexture> depth = lookNone_;
+    if (auto it = resolves_.find(sceneDepth_); it != resolves_.end() && sceneDepthFrame_ + 1 == frame_ && it->second.tex) depth = it->second.tex;
+    // In display order first: a copy, for the frame's own format need not have an sRGB twin.
+    int cur = 0;
+    PostPass(lookFrame_[0].tex, "present_ps", src, nil, std::array<uint32_t, 4>{swizzle, 0, 0, 0}.data(), 16, false);
+    seconds = seconds > 0 ? std::min(seconds, 0.1) : 1.0 / 30;
+    lookClock_ += seconds;
+    for (const looks::Pass& p : look_.passes) {
+      if (p.once && !lookFirst_) continue;
+      const std::string out = p.out;
+      const bool toFrame = !out.compare(0, 5, "frame");
+      LookTex& to = toFrame ? lookFrame_[cur ^ 1] : lookTex_[out];
+      if (to.other) std::swap(to.tex, to.other);
+      const MTLPixelFormat pf = LookFormat(out);
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = out == "frame:s" ? to.linear : to.tex;
+      rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      if (measuring_) MeasurePass(rp, std::string("look ") + p.shader);
+      id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+      [e setRenderPipelineState:LookPipeline(lookLib_, p.shader, pf)];
+      NSUInteger n = 0;
+      for (const char* at = p.in; *at;) {
+        const char* end = std::strchr(at, ' ');
+        const std::string in(at, end ? size_t(end - at) : std::strlen(at));
+        at = end ? end + 1 : at + in.size();
+        id<MTLTexture> t;
+        if (in == "frame") t = lookFrame_[cur].tex;
+        else if (in == "frame:s") t = lookFrame_[cur].linear;
+        else if (in == "depth") t = depth;
+        else if (in == "lut") t = lookTable_;
+        else t = in == out ? to.other : lookTex_[in].tex;  // (its own: the last frame's)
+        [e setFragmentTexture:t atIndex:n++];
+      }
+      const looks::Args args = looks::MakeArgs(p, uint32_t(w), uint32_t(h), aspect, seconds, lookClock_, lookFirst_);
+      [e setFragmentBytes:&args length:sizeof args atIndex:0];
+      [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [e endEncoding];
+      if (to.tex.mipmapLevelCount > 1) {
+        id<MTLBlitCommandEncoder> b = [cmd_ blitCommandEncoder];
+        [b generateMipmapsForTexture:to.tex];
+        [b endEncoding];
+      }
+      if (toFrame) cur ^= 1;
+    }
+    lookFirst_ = false;
+    return lookFrame_[cur].tex;
   }
 
   // ------------------------------------------------------------ MetalFX upscaling
@@ -2027,6 +2282,7 @@ class MetalRenderer final : public Renderer {
   ResolveEntry* LiveResolve(const TextureFetch& f) {
     auto it = resolves_.find(f.base());
     if (it == resolves_.end()) return nullptr;
+    if (shadow_.at && it->first == shadow_.shape.key) BreakShadowPlan("read before the last map was drawn");
     ResolveEntry& e = it->second;
     if (e.checkedFrame != frame_) {
       // Nothing wrote the resolved memory since the last look: still live.
@@ -2074,15 +2330,34 @@ class MetalRenderer final : public Renderer {
     ResolveEntry& e = *ep;
     SizeOf size(drawnSize_, e.size);
     uint32_t w = std::min(f.width(), e.width), h = std::min(f.height(), e.height);
-    uint64_t vkey = (uint64_t(f.swizzle()) << 32) | (uint64_t(w) << 16) | h;
+    // (a depth texture that isn't filtered as its copy would be: this read gets the copy, kept until the next maps)
+    const uint64_t copied = e.tex && IsDepth(e.tex) && !shadow_.between && (f.magFilter() == 1 || f.minFilter() == 1) ? 1ull << 63 : 0;
+    uint64_t vkey = copied | (uint64_t(f.swizzle()) << 32) | (uint64_t(w) << 16) | h;
     auto v = e.views.find(vkey);
     if (v != e.views.end()) return v->second;
     id<MTLTexture> src = e.tex;
+    if (copied) {
+      __strong id<MTLTexture>& c = e.rawCrops[copied];
+      if (!c) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                     width:src.width
+                                                                                    height:src.height
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate;
+        c = [dev_ newTextureWithDescriptor:d];
+        if (!c) return nil;
+        EndEncoder();
+        DepthToColour(src, c, 0, 0, e.width, e.height, true);
+        g_work.shadowCopies++;
+      }
+      src = c;
+    }
     bool reusedCrop = false;
     if (w != e.width || h != e.height) {  // the fetch covers part of the resolve: copy that part
       uint32_t hw = std::min<uint32_t>(SX(w), uint32_t(e.tex.width)), hh = std::min<uint32_t>(SY(h), uint32_t(e.tex.height));
       if (!src || !hw || !hh) return nil;
-      uint64_t extent = (uint64_t(hw) << 32) | hh;
+      uint64_t extent = copied | (uint64_t(hw) << 32) | hh;
       auto crop = e.rawCrops.find(extent);
       if (crop != e.rawCrops.end()) {
         src = crop->second;
@@ -2097,7 +2372,9 @@ class MetalRenderer final : public Renderer {
                                                  textureType:MTLTextureType2D
                                                       levels:NSMakeRange(0, 1)
                                                       slices:NSMakeRange(0, 1)
-                                                     swizzle:Swizzle(e.swapped ? SwapRedBlue(f.swizzle()) : f.swizzle())];
+                                                     swizzle:Swizzle(IsDepth(src)  ? DepthSwizzle(f.swizzle())
+                                                                     : e.swapped ? SwapRedBlue(f.swizzle())
+                                                                                 : f.swizzle())];
     if (!view) return nil;
     e.views[vkey] = view;
     if (reusedCrop) frameCropBlitsAvoided_++;
@@ -2454,6 +2731,7 @@ class MetalRenderer final : public Renderer {
     id<MTLRenderPipelineState> pipe = nil;
     id<MTLDepthStencilState> depthState = nil;
     bool viewport = false, scissorSet = false, blendSet = false, sysSet = false;
+    uint32_t placeX = 0, placeY = 0;  // the viewport's corner
     int32_t scissor[4] = {};
     int cull = -1, winding = -1, clip = -1;
     int64_t stencilRef = -1;
@@ -2588,6 +2866,13 @@ class MetalRenderer final : public Renderer {
   uint32_t indexPos_ = 0;
 
   // ------------------------------------------------------------ draws
+  // The same draw again, in a new pass.
+  void Redo(const DrawCall& d, bool depthOnly) {
+    const bool was = std::exchange(redoing_, true);
+    DrawPrimitives(d, depthOnly);
+    redoing_ = was;
+  }
+  bool redoing_ = false;
   void DrawPrimitives(const DrawCall& d, bool depthOnly) {
     PhaseTimer pt(kPhaseDraws);
     const RegisterFile& r = *regs_;
@@ -2619,6 +2904,24 @@ class MetalRenderer final : public Renderer {
     if (!pitch) return;
     int32_t sx0, sy0, sx1, sy1;
     Scissor(sx0, sy0, sx1, sy1);
+    // World geometry outside the shadow map being drawn is left out (shadow_cull.h).
+    bool inParts = false;
+    if (SizeClass(pitch) == DrawnSize::kShadow) {
+      shadow_.draws++;
+      if (depthOnly && d.vs->hash == ShadowCull::kWorldShader) {
+        inParts = cull_.Visible(d, mem_, sx0, sy0, sx1, sy1, frame_, WriteWatch{}, cullParts_);
+        if (!redoing_) {  // (a draw made again in a new pass counts once)
+          g_work.worldDraws++;
+          g_work.worldIndices += hostCount;
+          if (!inParts) g_work.worldUnjudged++, g_work.worldDrawn += hostCount;
+          for (const ShadowCull::Part& p : cullParts_) g_work.worldDrawn += p.count;
+        }
+        if (inParts && cullParts_.empty()) {
+          g_work.worldLeftOut++;
+          return;
+        }
+      }
+    }
     uint32_t needH = uint32_t(sy1);
     const uint32_t msaa = (si >> 16) & 3;
     uint32_t colorMask = 0, writeMasks[4] = {};
@@ -2657,6 +2960,10 @@ class MetalRenderer final : public Renderer {
     RenderTarget* depth = useDepth ? &Target(r[RB_DEPTH_INFO] & 0xFFF, pitch, 0, true, needH, samples) : nullptr;
     if (!colorMask && !depth) return;  // (writes nothing)
     if (depth) depth->msaa = msaa;
+    // A shadow map that goes straight into its place in the texture the game copies it to (ShadowPlan).
+    const bool inPlace = depth && DrawInPlace(*depth, !colorMask && (depthOnly || !(r[SQ_PROGRAM_CNTL] & (1u << 18))));
+    id<MTLTexture> depthTex = inPlace ? shadow_.next : depth ? depth->tex : nil;
+    const uint32_t placeX = inPlace ? shadow_.parts[shadow_.at].col : 0, placeY = inPlace ? shadow_.parts[shadow_.at].row : 0;
     // The pass covers the smallest attachment's rows (all have those needed).
     uint32_t passH = UINT32_MAX;
     for (auto* c : color)
@@ -2667,6 +2974,13 @@ class MetalRenderer final : public Renderer {
     bool keepDepth = !depth && encoder_ && !needPassRestart_ && passDepth_ && DrawsOnWithDepth(needH, passH, passH_);
     for (uint32_t i = 0; i < 4 && keepDepth; i++)
       keepDepth = color[i] ? passColor_[i] == color[i]->tex && !color[i]->owed : !passColor_[i];
+    // No colour written, but the open pass has this depth target and colour targets: it stays open too.
+    bool keepColor = !colorMask && depth && encoder_ && !needPassRestart_ && passDepth_ == depth->tex && !depth->owed &&
+                     DrawsOnWithColour(needH, passH_);
+    if (keepColor) {
+      keepColor = false;
+      for (uint32_t i = 0; i < 4; i++) keepColor |= passColor_[i] != nil;
+    }
 
     // Shaders.
     uint64_t shadersT0 = PhaseNow();
@@ -2731,7 +3045,8 @@ class MetalRenderer final : public Renderer {
     pd.depthWrite = PixelBits(po);
     pd.paramGenReg = po.paramGenReg;
     for (uint32_t i = 0; i < 4; i++) {
-      pd.colorFormat[i] = uint32_t(color[i] ? color[i]->tex.pixelFormat : MTLPixelFormatInvalid);
+      id<MTLTexture> attached = color[i] ? color[i]->tex : keepColor ? passColor_[i] : nil;
+      pd.colorFormat[i] = uint32_t(attached ? attached.pixelFormat : MTLPixelFormatInvalid);
       pd.writeMask[i] = writeMasks[i];
       pd.blend[i] = r[i == 0 ? RB_BLENDCONTROL0 : RB_BLENDCONTROL1 + i - 1];
     }
@@ -2764,17 +3079,18 @@ class MetalRenderer final : public Renderer {
       if (clearIn[i] == OwedClearIn::kOwnPass) SettleClear(*att[i]);
       else owed = true;
     }
-    bool same = !owed && encoder_ && !needPassRestart_ && (keepDepth || passDepth_ == (depth ? depth->tex : nil));
-    for (uint32_t i = 0; i < 4 && same; i++) same = passColor_[i] == (color[i] ? color[i]->tex : nil);
+    bool same = !owed && encoder_ && !needPassRestart_ && (keepDepth || passDepth_ == depthTex);
+    for (uint32_t i = 0; i < 4 && same && !keepColor; i++) same = passColor_[i] == (color[i] ? color[i]->tex : nil);
     if (keepDepth) g_work.depthKept++;
+    if (keepColor) g_work.colorKept++;
     if (!same) {
       EndEncoder();
       needPassRestart_ = false;
       MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
       // The pass covers its area only (the smallest attachment's rows): the
       // GPU loads and stores nothing outside it, and leaves it as it was.
-      rp.renderTargetWidth = SX(std::max(pitch, 16u));
-      rp.renderTargetHeight = SY(passH);
+      rp.renderTargetWidth = inPlace ? depthTex.width : SX(std::max(pitch, 16u));
+      rp.renderTargetHeight = inPlace ? depthTex.height : SY(passH);
       auto onLoad = [&](uint32_t i) { return att[i]->owed && clearIn[i] == OwedClearIn::kLoad; };
       for (uint32_t i = 0; i < 4; i++) {
         if (!color[i]) continue;
@@ -2786,15 +3102,21 @@ class MetalRenderer final : public Renderer {
         passColor_[i] = color[i]->tex;
       }
       if (depth) {
-        rp.depthAttachment.texture = depth->tex;
-        rp.depthAttachment.loadAction = onLoad(4) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.depthAttachment.clearDepth = depth->owed.v[0];
+        const bool first = inPlace && !shadow_.begun;  // (all of the texture is cleared to what its first map is)
+        if (first) {
+          shadow_.begun = true;
+          shadow_.clear = shadow_.mapClear;
+          shadow_.stencil = shadow_.mapStencil;
+        }
+        rp.depthAttachment.texture = depthTex;
+        rp.depthAttachment.loadAction = first || onLoad(4) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.clearDepth = first ? shadow_.clear : depth->owed.v[0];
         rp.depthAttachment.storeAction = MTLStoreActionUnknown;
-        rp.stencilAttachment.texture = depth->tex;
-        rp.stencilAttachment.loadAction = onLoad(4) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.stencilAttachment.clearStencil = depth->owed.stencil;
+        rp.stencilAttachment.texture = depthTex;
+        rp.stencilAttachment.loadAction = first || onLoad(4) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.stencilAttachment.clearStencil = first ? shadow_.stencil : depth->owed.stencil;
         rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
-        passDepth_ = depth->tex;
+        passDepth_ = depthTex;
       }
       PlanInPassResolve(rp, color, depth);
       rp.visibilityResultBuffer = countBuf_;
@@ -2805,7 +3127,8 @@ class MetalRenderer final : public Renderer {
           if (color[i]) nColor++, first = first ? first : color[i];
         std::string kind = std::string("draws to ") + TargetDesc(first ? first : depth);
         if (nColor > 1) kind += " (" + std::to_string(nColor) + " colour)";
-        if (!nColor) kind += " depth only";
+        if (inPlace) kind = "draws to the shadow maps in place";
+        else if (!nColor) kind += " depth only";
         else if (depth) kind += " + depth";
         MeasurePass(rp, std::move(kind), true);
       }
@@ -2826,6 +3149,17 @@ class MetalRenderer final : public Renderer {
       passW_ = pitch;
       passH_ = passH;
       dirty_ = true;
+    }
+    if (inPlace && shadow_.owesClear) {  // (its place was cleared with the whole texture, unless to something else)
+      shadow_.owesClear = false;
+      if (shadow_.mapClear != shadow_.clear || shadow_.mapStencil != shadow_.stencil) {
+        [encoder_ setViewport:(MTLViewport){0, 0, double(depthTex.width), double(depthTex.height), 0, 1}];
+        depth->owed = {shadow_.shape.width, shadow_.shape.height, shadow_.mapStencil, {shadow_.mapClear, 0, 0, 0}};
+        DrawOwedClear(encoder_, color, depth, true, passH, samples, placeX, placeY);
+        depth->owed = {};
+        passSerial_++;  // (its state and buffers replaced those of this pass's draws: all set again)
+        g_work.clearsDrawn++;
+      }
     }
     id<MTLRenderCommandEncoder> e = encoder_;
     // Render state is set only where it differs from what this pass's encoder
@@ -2850,13 +3184,20 @@ class MetalRenderer final : public Renderer {
     }
 
     // Fixed function state.
-    if (!es.viewport) {
-      [e setViewport:(MTLViewport){0, 0, double(SX(passW_)), double(SY(passH_)), 0, 1}];
+    if (!es.viewport || es.placeX != placeX || es.placeY != placeY) {
+      [e setViewport:(MTLViewport){double(SX(placeX)), double(SY(placeY)), double(SX(passW_)), double(SY(passH_)), 0, 1}];
       es.viewport = true;
+      es.placeX = placeX;
+      es.placeY = placeY;
     }
     int32_t x0 = std::min<int32_t>(sx0, passW_), y0 = std::min<int32_t>(sy0, passH_);
     int32_t x1 = std::min<int32_t>(sx1, passW_), y1 = std::min<int32_t>(sy1, passH_);
+    if (inPlace) {  // (what the surface has beside the map isn't copied: the next map is there)
+      x1 = std::min<int32_t>(x1, int32_t(shadow_.shape.width));
+      y1 = std::min<int32_t>(y1, int32_t(shadow_.shape.height));
+    }
     if (x1 <= x0 || y1 <= y0) return;
+    x0 += int32_t(placeX), x1 += int32_t(placeX), y0 += int32_t(placeY), y1 += int32_t(placeY);
     if (!es.scissorSet || es.scissor[0] != x0 || es.scissor[1] != y0 || es.scissor[2] != x1 || es.scissor[3] != y1) {
       SetScissor(e, x0, y0, x1, y1);
       es.scissorSet = true;
@@ -2915,7 +3256,7 @@ class MetalRenderer final : public Renderer {
       if (!encoder_ || needPassRestart_) {  // the arena wrapped: a sync ended the pass, redo this draw in a new one
         g_phaseNs[kPhaseConstants].fetch_add(PhaseNow() - constT0, std::memory_order_relaxed);
         wraps_++;
-        DrawPrimitives(d, depthOnly);
+        Redo(d, depthOnly);
         return;
       }
     }
@@ -2930,7 +3271,7 @@ class MetalRenderer final : public Renderer {
       indexed = Indices(d, hostCount, indexBuf, indexOff);
       if (!encoder_ || needPassRestart_) {  // the arena wrapped: redo in a new pass
         wraps_++;
-        DrawPrimitives(d, depthOnly);
+        Redo(d, depthOnly);
         return;
       }
     }
@@ -3010,7 +3351,7 @@ class MetalRenderer final : public Renderer {
         uint32_t off = Upload(d.immediate, d.immediateDwords * 4);
         if (!encoder_ || needPassRestart_) {  // the arena wrapped: redo in a new pass
           wraps_++;
-          DrawPrimitives(d, depthOnly);
+          Redo(d, depthOnly);
           return;
         }
         [e setVertexBuffer:upload_[arena_] offset:off atIndex:3];
@@ -3025,7 +3366,7 @@ class MetalRenderer final : public Renderer {
       sys.texClass[1] = BindTextures(ps.textures, true);
     }
     if (needPassRestart_ || !encoder_) {  // a texture upload had to sync: redo in a new pass
-      DrawPrimitives(d, depthOnly);
+      Redo(d, depthOnly);
       return;
     }
     if (es.pass != passSerial_) {  // (can't happen: a new pass above redoes the draw)
@@ -3041,7 +3382,15 @@ class MetalRenderer final : public Renderer {
       g_work.stateSkips++;
     }
     CountDraw(msaa, samples);
-    if (indexed) {
+    if (indexed && inParts) {
+      for (const ShadowCull::Part& p : cullParts_)
+        [encoder_ drawIndexedPrimitives:mt
+                             indexCount:p.count
+                              indexType:MTLIndexTypeUInt16
+                            indexBuffer:indexBuf
+                      indexBufferOffset:indexOff + p.first * 2];
+      g_work.indexedDraws++;
+    } else if (indexed) {
       [encoder_ drawIndexedPrimitives:mt
                            indexCount:hostCount
                             indexType:d.index32() ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -3153,6 +3502,11 @@ class MetalRenderer final : public Renderer {
     int32_t x0, y0, x1, y1;
     if (!ResolveArea(x0, y0, x1, y1)) return;
     const uint32_t pitch = r[RB_SURFACE_INFO] & 0x3FFF;
+    if (SizeClass(pitch) == DrawnSize::kShadow) {
+      if (src == 4 && cmd <= 1 && !colorClear && CopyInPlace(x0, y0, x1, y1, depthClear)) return;
+      if (src == 4 && cmd <= 1) SeeShadowCopy(x0, y0, x1, y1, depthClear);
+      shadow_.draws = 0;
+    }
     // Copies must see all producer stores. Only a clear-only packet can defer
     // ending the producer until OweClear knows the exact texture and extent.
     const uint32_t surfSamples = PassSamples(r[RB_SURFACE_INFO]);  // (the targets the pass before it drew to)
@@ -3269,8 +3623,9 @@ class MetalRenderer final : public Renderer {
   // Does the clear owed to the first colour target or the depth target as a
   // quad at the start of the pass `e` (a new encoder; the draws after it set all
   // the state they need).
+  // (col, row): where the target is in the pass's texture (ShadowPlan)
   void DrawOwedClear(id<MTLRenderCommandEncoder> e, RenderTarget* const color[4], const RenderTarget* depth, bool clearDepth,
-                     uint32_t passRows, uint32_t samples) {
+                     uint32_t passRows, uint32_t samples, uint32_t col = 0, uint32_t row = 0) {
     const RenderTarget& t = clearDepth ? *depth : *color[0];
     MTLPixelFormat formats[5];
     for (int i = 0; i < 4; i++) formats[i] = color[i] ? color[i]->tex.pixelFormat : MTLPixelFormatInvalid;
@@ -3299,7 +3654,7 @@ class MetalRenderer final : public Renderer {
       [e setDepthStencilState:ClearDepthState()];
       [e setStencilReferenceValue:t.owed.stencil];
     }
-    SetScissor(e, 0, 0, int32_t(std::min(t.owed.cols, t.width)), int32_t(std::min(t.owed.rows, passRows)));
+    SetScissor(e, int32_t(col), int32_t(row), int32_t(col + std::min(t.owed.cols, t.width)), int32_t(row + std::min(t.owed.rows, passRows)));
     [e setFragmentBytes:t.owed.v length:16 atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   }
@@ -3406,6 +3761,335 @@ class MetalRenderer final : public Renderer {
     dirty_ = true;
   }
 
+  // ------------------------------------------------------------ shadow maps in place (ShadowPlan)
+  static bool IsDepth(id<MTLTexture> t) { return t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8; }
+  // A depth texture's own channels all hold the depth; the copies' (R32Float) are depth, 0, 0, 1.
+  static uint32_t DepthSwizzle(uint32_t swizzle) {
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+      const uint32_t c = (swizzle >> (3 * i)) & 7;
+      o |= (c == 1 || c == 2 ? 4u : c == 3 ? 5u : c) << (3 * i);
+    }
+    return o;
+  }
+  // Whether a shader gets from a depth texture, through a view, what it gets from the copies: read at its texels,
+  // and between them. If not at its texels, the copies stay; if not between them, only what reads so gets a copy.
+  void TestDepthReads() {
+    SizeOf size(drawnSize_, DrawnSize::kGuest);
+    auto make = [&](MTLPixelFormat f, uint32_t w, MTLStorageMode mode) {
+      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:w mipmapped:NO];
+      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      d.storageMode = mode;
+      return [dev_ newTextureWithDescriptor:d];
+    };
+    auto view = [&](id<MTLTexture> t, uint32_t swizzle) {
+      return [t newTextureViewWithPixelFormat:t.pixelFormat
+                                  textureType:MTLTextureType2D
+                                       levels:NSMakeRange(0, 1)
+                                       slices:NSMakeRange(0, 1)
+                                      swizzle:Swizzle(swizzle)];
+    };
+    RenderTarget t;  // 4x4: its left half 0.75, the rest 0.25
+    t.tex = make(MTLPixelFormatDepth32Float_Stencil8, 4, MTLStorageModePrivate);
+    t.width = t.height = 4;
+    t.owed = {2, 4, 3, {0.75f, 0, 0, 0}};
+    id<MTLTexture> copy = make(MTLPixelFormatR32Float, 4, MTLStorageModePrivate);
+    id<MTLTexture> from[2] = {t.tex ? view(t.tex, DepthSwizzle(0x688)) : nil, copy ? view(copy, 0x688) : nil};  // (x y z w)
+    id<MTLTexture> out[4];
+    for (auto& o : out) o = make(MTLPixelFormatRGBA32Float, 8, MTLStorageModeShared);
+    float got[4][8][8][4] = {};
+    if (from[0] && from[1] && out[0] && out[1] && out[2] && out[3] && util_) {
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.depthAttachment.texture = t.tex;
+      rp.depthAttachment.loadAction = MTLLoadActionClear;
+      rp.depthAttachment.clearDepth = 0.25;
+      rp.depthAttachment.storeAction = MTLStoreActionStore;
+      rp.stencilAttachment.texture = t.tex;
+      rp.stencilAttachment.loadAction = MTLLoadActionClear;
+      rp.stencilAttachment.clearStencil = 1;
+      rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+      id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+      RenderTarget* const none[4] = {};
+      DrawOwedClear(e, none, &t, true, 4, 1);
+      [e endEncoding];
+      DepthToColour(t.tex, copy, 0, 0, 4, 4, true);
+      const float all[2] = {1, 1};
+      for (int i = 0; i < 4; i++) PostPass(out[i], i < 2 ? "resample_near_ps" : "resample_ps", from[i & 1], nil, all, sizeof all, false);
+      CommitAndWait();
+      NewCommandBuffer();
+      for (int i = 0; i < 4; i++) [out[i] getBytes:got[i] bytesPerRow:sizeof got[i][0] fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+    }
+    bool near = true;
+    float worst = 0;
+    for (int y = 0; y < 8; y++)
+      for (int x = 0; x < 8; x++) {
+        const float want[4] = {x < 4 ? 0.75f : 0.25f, 0, 0, 1};
+        near = near && !memcmp(got[0][y][x], want, sizeof want) && !memcmp(got[1][y][x], want, sizeof want);
+        for (int c = 0; c < 4; c++) worst = std::max(worst, std::fabs(got[2][y][x][c] - got[3][y][x][c]));
+      }
+    shadow_.able = near;
+    shadow_.between = worst < 1e-6f;
+    const float* d = got[0][0][0];
+    PS_LOG("metal", "shadow maps: %s (a depth texture reads as %g %g %g %g for 0.75; between texels %s: %g for %g)",
+           near ? "drawn straight into their places once two frames are alike" : "copied into their places", d[0], d[1], d[2], d[3],
+           shadow_.between ? "as the copies" : "not as the copies, copied for that", got[2][0][3][0], got[3][0][3][0]);
+  }
+
+  // A copy of the shadow maps' surface that is made (not in place): what the next frames may do in place.
+  void SeeShadowCopy(int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool cleared) {
+    if (!shadow_.able) return;
+    const RegisterFile& r = *regs_;
+    const uint32_t info = r[RB_COPY_DEST_INFO], base = r[RB_COPY_DEST_BASE] & 0x1FFFF000u, fmt = (info >> 7) & 0x3F, dp = r[RB_COPY_DEST_PITCH];
+    ShadowPlan::Shape at;
+    at.destWidth = dp & 0x3FFF, at.destHeight = (dp >> 16) & 0x3FFF, at.format = fmt;
+    at.width = uint32_t(x1), at.height = uint32_t(y1);
+    at.tile = r[RB_DEPTH_INFO] & 0xFFF, at.pitch = r[RB_SURFACE_INFO] & 0x3FFF;
+    at.key = shadow_.seen.empty() ? base : shadow_.seenShape.key;
+    ShadowPlan::Part p{base, 0, 0};
+    bool fits = cleared && shadow_.draws && !x0 && !y0 && ((r[RB_SURFACE_INFO] >> 16) & 3) == 0;
+    if (shadow_.seen.empty()) {
+      shadow_.seenShape = at;
+      fits = fits && at.width <= at.destWidth && at.height <= at.destHeight;
+    } else {
+      const uint32_t bpp = GetFormatInfo(fmt).bytesPerBlock;
+      const ResolvePart part = base > at.key ? FindResolvePart(base - at.key, at.destWidth, at.destHeight, bpp, at.width, at.height) : ResolvePart{};
+      p.col = part.col, p.row = part.row;
+      fits = fits && at == shadow_.seenShape && part.found;
+      for (const ShadowPlan::Part& o : shadow_.seen)  // (none over another)
+        fits = fits && (p.col >= o.col + at.width || o.col >= p.col + at.width || p.row >= o.row + at.height || o.row >= p.row + at.height);
+    }
+    if (!fits) shadow_.seenOdd = true;
+    shadow_.seen.push_back(p);
+  }
+  void ShadowFrameEnds() {
+    if (shadow_.begun || shadow_.drawing || shadow_.at) BreakShadowPlan("not all of them drawn in a frame");
+    if (!shadow_.on && shadow_.able && !shadow_.seenOdd && shadow_.seen.size() >= 2 && shadow_.seen == shadow_.before &&
+        shadow_.seenShape == shadow_.shape && shadow_.breaks < 20) {
+      shadow_.on = true;
+      shadow_.parts = shadow_.seen;
+      static int told = 0;
+      if (told++ < 8)
+        PS_LOG("metal", "shadow maps: %zu of %ux%u drawn straight into %08X (%ux%u) from here on", shadow_.parts.size(), shadow_.shape.width,
+               shadow_.shape.height, shadow_.shape.key, shadow_.shape.destWidth, shadow_.shape.destHeight);
+    }
+    if (!shadow_.on) {
+      shadow_.before = shadow_.seenOdd ? std::vector<ShadowPlan::Part>{} : shadow_.seen;
+      shadow_.shape = shadow_.seenShape;
+    }
+    shadow_.seen.clear();
+    shadow_.seenOdd = false;
+    shadow_.seenShape = {};
+  }
+  bool ShadowSurface(uint32_t tile, uint32_t pitch) const {
+    return shadow_.on && tile == shadow_.shape.tile && pitch == shadow_.shape.pitch;
+  }
+
+  // A draw to `depth`: into its map's place? `plain`: it writes nothing but depth, and doesn't ask where it is.
+  bool DrawInPlace(RenderTarget& depth, bool plain) {
+    if (!ShadowSurface(depth.baseTile, depth.pitch) || depth.samples > 1) return false;
+    if (shadow_.drawing) {
+      if (plain && !depth.owed && &depth == shadow_.target) return true;
+      BreakShadowPlan(plain ? "cleared while drawn" : "a draw of another kind");
+      return false;
+    }
+    SizeOf size(drawnSize_, DrawnSize::kShadow);
+    const ShadowPlan::Shape& sh = shadow_.shape;
+    const NSUInteger w = SX(sh.destWidth), h = SY(sh.destHeight);
+    auto it = resolves_.find(sh.key);
+    const bool ready = plain && shadow_.at < shadow_.parts.size() && depth.owed && depth.owed.cols >= sh.width && depth.owed.rows >= sh.height &&
+                       it != resolves_.end() && it->second.tex && it->second.size == DrawnSize::kShadow && it->second.width == sh.destWidth &&
+                       it->second.height == sh.destHeight && it->second.format == sh.format && it->second.tex.width == w && it->second.tex.height == h;
+    if (!ready) {
+      BreakShadowPlan("drawn another way");
+      return false;
+    }
+    if (!shadow_.at && (!shadow_.next || shadow_.next.width != w || shadow_.next.height != h)) {
+      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                   width:w
+                                                                                  height:h
+                                                                               mipmapped:NO];
+      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      d.storageMode = MTLStorageModePrivate;
+      shadow_.next = [dev_ newTextureWithDescriptor:d];
+      if (!shadow_.next) {
+        shadow_.able = false;
+        BreakShadowPlan("no texture");
+        return false;
+      }
+    }
+    shadow_.target = &depth;
+    shadow_.drawing = shadow_.owesClear = true;
+    shadow_.mapClear = depth.owed.v[0];
+    shadow_.mapStencil = depth.owed.stencil;
+    depth.owed = {};
+    return true;
+  }
+
+  // The copy in *regs_, of the shadow maps' surface: true when the map is in its place already.
+  bool CopyInPlace(int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool cleared) {
+    const RegisterFile& r = *regs_;
+    const uint32_t tile = r[RB_DEPTH_INFO] & 0xFFF, pitch = r[RB_SURFACE_INFO] & 0x3FFF;
+    if (!ShadowSurface(tile, pitch)) return false;
+    const ShadowPlan::Shape& sh = shadow_.shape;
+    const uint32_t base = r[RB_COPY_DEST_BASE] & 0x1FFFF000u, dp = r[RB_COPY_DEST_PITCH];
+    RenderTarget& rt = Target(tile, pitch, 0, true, uint32_t(y1), PassSamples(r[RB_SURFACE_INFO]));
+    bool ok = cleared && shadow_.at < shadow_.parts.size() && base == shadow_.parts[shadow_.at].base && !x0 && !y0 && uint32_t(x1) == sh.width &&
+              uint32_t(y1) == sh.height && (dp & 0x3FFF) == sh.destWidth && ((dp >> 16) & 0x3FFF) == sh.destHeight &&
+              ((r[RB_COPY_DEST_INFO] >> 7) & 0x3F) == sh.format && shadow_.begun && resolves_.count(sh.key);
+    if (ok && shadow_.drawing) {
+      ok = &rt == shadow_.target && !rt.owed && (!shadow_.owesClear || (shadow_.mapClear == shadow_.clear && shadow_.mapStencil == shadow_.stencil));
+    } else if (ok) {  // (nothing was drawn into it: its place is as the texture was cleared)
+      ok = rt.owed.cols >= sh.width && rt.owed.rows >= sh.height && rt.owed.v[0] == shadow_.clear && rt.owed.stencil == shadow_.stencil;
+      if (ok) rt.owed = {};
+    }
+    if (!ok) {
+      BreakShadowPlan("copied another way");
+      return false;
+    }
+    ResolveEntry& e = resolves_[sh.key];
+    if (!shadow_.at) WatchResolved(e, base, sh.destWidth, sh.destHeight);
+    e.version++;
+    g_work.resolves++;
+    g_work.shadowsInPlace++;
+    shadow_.draws = 0;
+    shadow_.drawing = shadow_.owesClear = false;
+    shadow_.target = nullptr;
+    shadow_.at++;
+    const uint32_t raw = r[RB_DEPTH_CLEAR];
+    const float v[4] = {DepthFromRaw(raw >> 8, (r[RB_DEPTH_INFO] >> 16) & 1), 0, 0, 0};
+    rt.msaa = (r[RB_SURFACE_INFO] >> 16) & 3;
+    OweClear(rt, OwedClear{std::min(uint32_t(x1), rt.width), std::min(uint32_t(y1), rt.height), raw & 0xFF, {v[0], 0, 0, 0}});
+    ClearOverlappedDepth(rt, y0, y1, v, raw & 0xFF);
+    if (shadow_.at == shadow_.parts.size()) {  // the last: the texture is the copies' destination now
+      shadow_.last = true;
+      EndEncoder();
+      shadow_.last = false;
+      id<MTLTexture> old = e.tex;
+      e.tex = shadow_.next;
+      e.swapped = false;
+      shadow_.next = IsDepth(old) ? old : nil;
+      shadow_.begun = false;
+      shadow_.at = 0;
+      if (++shadow_.steady >= 600) shadow_.breaks = shadow_.steady = 0;
+      ShadowsChanged(e);
+    }
+    return true;
+  }
+  void ShadowsChanged(ResolveEntry& e) {
+    e.views.clear();
+    e.rawCrops.clear();
+    resolveGen_++;
+    texGen_++;
+  }
+
+  // The game does it another way: the maps drawn so far go where their copies would have put them, one half drawn to
+  // its surface, and from here on it is as before (until two frames in a row are alike again).
+  void BreakShadowPlan(const char* why) {
+    if (!shadow_.on) return;
+    static int told = 0;
+    if (told++ < 20) PS_LOG("metal", "shadow maps: copied again: %s (map %u%s)", why, shadow_.at, shadow_.drawing ? ", being drawn" : "");
+    SizeOf size(drawnSize_, DrawnSize::kShadow);
+    const ShadowPlan::Shape& sh = shadow_.shape;
+    auto it = resolves_.find(sh.key);
+    if (shadow_.begun) {
+      EndEncoder();
+      if (it != resolves_.end() && it->second.tex && it->second.tex.width == shadow_.next.width && it->second.tex.height == shadow_.next.height)
+        for (uint32_t i = 0; i < shadow_.at; i++) {
+          const ShadowPlan::Part& p = shadow_.parts[i];
+          if (IsDepth(it->second.tex)) CopyDepthPart(shadow_.next, SX(p.col), SY(p.row), it->second.tex, SX(p.col), SY(p.row), SX(sh.width), SY(sh.height));
+          else DepthToColour(shadow_.next, it->second.tex, p.col, p.row, sh.width, sh.height, false);
+        }
+    }
+    if (shadow_.drawing) {
+      RenderTarget& rt = *shadow_.target;
+      if (shadow_.owesClear) {
+        if (!rt.owed) rt.owed = {sh.width, sh.height, shadow_.mapStencil, {shadow_.mapClear, 0, 0, 0}};
+      } else if (shadow_.begun && rt.tex) {
+        const ShadowPlan::Part& p = shadow_.parts[shadow_.at];
+        CopyDepthPart(shadow_.next, SX(p.col), SY(p.row), rt.tex, 0, 0, SX(sh.width), SY(sh.height));
+      }
+    }
+    if (it != resolves_.end()) ShadowsChanged(it->second);
+    shadow_.on = shadow_.begun = shadow_.drawing = shadow_.owesClear = false;
+    shadow_.at = 0;
+    shadow_.target = nullptr;
+    shadow_.next = nil;
+    shadow_.before.clear();
+    shadow_.breaks++;
+    shadow_.steady = 0;
+    g_work.shadowBreaks++;
+  }
+  void CopyDepthPart(id<MTLTexture> from, uint32_t fx, uint32_t fy, id<MTLTexture> to, uint32_t tx, uint32_t ty, uint32_t w, uint32_t h) {
+    w = std::min<uint32_t>({w, uint32_t(from.width) - fx, uint32_t(to.width) - tx});
+    h = std::min<uint32_t>({h, uint32_t(from.height) - fy, uint32_t(to.height) - ty});
+    id<MTLBlitCommandEncoder> b = [cmd_ blitCommandEncoder];
+    [b copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(fx, fy, 0) sourceSize:MTLSizeMake(w, h, 1)
+             toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(tx, ty, 0)];
+    [b endEncoding];
+    dirty_ = true;
+  }
+  // Part of a depth texture into the same part of a copies' one, as CopyToResolve makes it.
+  void DepthToColour(id<MTLTexture> from, id<MTLTexture> to, uint32_t col, uint32_t row, uint32_t w, uint32_t h, bool all) {
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = to;
+    rp.colorAttachments[0].loadAction = all ? MTLLoadActionDontCare : MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (measuring_) MeasurePass(rp, "shadow maps back to copies");
+    id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:UtilityPipeline("copy_depth_ps", to.pixelFormat, MTLPixelFormatInvalid)];
+    if (!all) SetScissor(e, int32_t(col), int32_t(row), int32_t(col + w), int32_t(row + h));  // (all: whatever size it has)
+    struct { int32_t ox, oy; float scale; uint32_t flags; } args = {0, 0, 1.f, 0};
+    [e setFragmentBytes:&args length:sizeof args atIndex:0];
+    [e setFragmentTexture:from atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    dirty_ = true;
+  }
+  // Before a copy of the shadow maps that is made: their texture is one that copies can go into.
+  void ShadowsToColour(const char* why) {
+    BreakShadowPlan(why);
+    for (auto& [key, e] : resolves_) {
+      if (e.size != DrawnSize::kShadow || !e.tex || !IsDepth(e.tex)) continue;
+      SizeOf size(drawnSize_, DrawnSize::kShadow);
+      EndEncoder();
+      MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                   width:e.tex.width
+                                                                                  height:e.tex.height
+                                                                               mipmapped:NO];
+      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      d.storageMode = MTLStorageModePrivate;
+      id<MTLTexture> t = [dev_ newTextureWithDescriptor:d];
+      if (!t) continue;
+      DepthToColour(e.tex, t, 0, 0, e.width, e.height, true);
+      e.tex = t;
+      ShadowsChanged(e);
+    }
+  }
+
+  // The guest memory under a resolve, for LiveResolve.
+  void WatchResolved(ResolveEntry& e, uint32_t base, uint32_t dw, uint32_t dh) {
+    TextureFetch probe{};
+    probe.d[0] = 2u | (((dw + 31) / 32) << 22) | 0x80000000u;
+    probe.d[1] = base | 6u;
+    probe.d[2] = (dw - 1) | ((dh - 1) << 13);
+    // The guest memory under the resolve, hashed to see the CPU write over it
+    // later. Unless it's the same range as last time and nothing has written
+    // it since that hash (write watch): then that hash still holds. (Hashing
+    // at every resolve was ~3 ms a frame in a race: 25 resolves, ~35 MiB.)
+    uint32_t span = TextureSpanBytes(probe);
+    bool same = !memcmp(e.memProbe.d, probe.d, sizeof probe.d);
+    if (same && e.watchSeq && rt::WatchUnchanged(probe.base(), span, e.watchSeq)) {
+      g_work.watchSkips++;
+    } else {
+      uint64_t seq = rt::WatchSeq();
+      bool watched = rt::WatchProtect(probe.base(), span);
+      e.memHash = HashMem(probe);
+      e.memProbe = probe;
+      e.watchSeq = watched ? seq : 0;
+    }
+    e.checkedFrame = frame_;
+  }
+
   // Copies EDRAM (x0,y0)-(x1,y1) to the same position of the destination.
   // Predicated tiling (the race: three 256-row strips) resolves each strip to
   // the destination base moved down by the strip's rows, and then samples the
@@ -3424,6 +4108,7 @@ class MetalRenderer final : public Renderer {
     uint32_t dp = r[RB_COPY_DEST_PITCH];
     MTLPixelFormat pf = depth ? MTLPixelFormatR32Float : ResolveDestFormat(fmt);
     uint32_t pitchW = dp & 0x3FFF;
+    if (depth && drawn == DrawnSize::kShadow) ShadowsToColour("copied");
     ResolvePart part;  // where this resolve's base is in the parent target
     uint32_t key = base;
     if (uint32_t bpp = GetFormatInfo(fmt).bytesPerBlock; bpp && pitchW) {
@@ -3438,6 +4123,7 @@ class MetalRenderer final : public Renderer {
     const bool isPart = part.found;  // (a part: not the parent's first pixel)
     int32_t ox = -int32_t(part.col), oy = -int32_t(part.row);  // destination = source - (ox, oy)
     int32_t dx0 = x0 - ox, dy0 = y0 - oy;
+    if (depth && drawn == DrawnSize::kPicture && !isPart && !x0 && !y0 && x1 >= 1280 && y1 >= 720) sceneDepth_ = key, sceneDepthFrame_ = frame_;
     ResolveEntry& e = resolves_[key];
     uint32_t dw, dh;
     if (isPart) {
@@ -3463,26 +4149,7 @@ class MetalRenderer final : public Renderer {
         e.height = dh;
         e.format = fmt;
       }
-      TextureFetch probe{};
-      probe.d[0] = 2u | (((dw + 31) / 32) << 22) | 0x80000000u;
-      probe.d[1] = base | 6u;
-      probe.d[2] = (dw - 1) | ((dh - 1) << 13);
-      // The guest memory under the resolve, hashed to see the CPU write over it
-      // later. Unless it's the same range as last time and nothing has written
-      // it since that hash (write watch): then that hash still holds. (Hashing
-      // at every resolve was ~3 ms a frame in a race: 25 resolves, ~35 MiB.)
-      uint32_t span = TextureSpanBytes(probe);
-      bool same = !memcmp(e.memProbe.d, probe.d, sizeof probe.d);
-      if (same && e.watchSeq && rt::WatchUnchanged(probe.base(), span, e.watchSeq)) {
-        g_work.watchSkips++;
-      } else {
-        uint64_t seq = rt::WatchSeq();
-        bool watched = rt::WatchProtect(probe.base(), span);
-        e.memHash = HashMem(probe);
-        e.memProbe = probe;
-        e.watchSeq = watched ? seq : 0;
-      }
-      e.checkedFrame = frame_;
+      WatchResolved(e, base, dw, dh);
     }
     e.views.clear();
     e.rawCrops.clear();  // includes writes through a strip's alias into this parent
@@ -3600,6 +4267,19 @@ class MetalRenderer final : public Renderer {
   id<MTLFXSpatialScaler> scaler_ = nil;
   id<MTLTexture> scaled_ = nil;  // the upscaled frame
   uint64_t scalerKey_ = 0;       // the sizes and format scaler_ was made for
+  // A ReShade preset (ApplyLook)
+  looks::Look look_;
+  id<MTLLibrary> lookLib_ = nil;  // nil: none
+  std::unordered_map<uint64_t, id<MTLRenderPipelineState>> lookPipes_;
+  std::unordered_map<std::string, LookTex> lookTex_;
+  LookTex lookFrame_[2];
+  id<MTLTexture> lookNone_ = nil, lookTable_ = nil;
+  NSUInteger lookW_ = 0, lookH_ = 0;
+  float lookAspect_ = 0;
+  bool lookFirst_ = true;
+  double lookClock_ = 0;
+  uint32_t sceneDepth_ = 0;  // the 3D view's depth copy (resolves_), and the frame it was made in
+  uint64_t sceneDepthFrame_ = 0;
   AntiAliasing aa_ = AntiAliasing::kOff;
   uint32_t aniso_ = 1;  // samplers' maximum anisotropy (1: off)
   bool extendMips_ = false;
@@ -3677,6 +4357,9 @@ class MetalRenderer final : public Renderer {
   uint64_t frame_ = 0, draws_ = 0;
   std::unordered_map<uint64_t, RenderTarget> rts_;
   std::unordered_map<uint32_t, ResolveEntry> resolves_;
+  ShadowPlan shadow_;
+  ShadowCull cull_;
+  std::vector<ShadowCull::Part> cullParts_;  // the draw's at hand
   std::unordered_map<uint64_t, CubeEntry> cubes_;
   uint64_t resolveGen_ = 0;  // bumped by every resolve
   std::unordered_map<uint64_t, TexEntry> textures_;
@@ -3782,10 +4465,11 @@ void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   // (kMslLayout: the generated shaders' interface; a new one makes the old
   // archive's functions useless, so it starts over instead of growing)
-  constexpr uint32_t kMslLayout = 7;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9);
+  constexpr uint32_t kMslLayout = 8;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9);
                                       // 4: getWeights (0.1.0-5); 5: the alpha test only where it is used;
                                       // 6: jumps ahead as plain ifs (0.1.0-9);
                                       // 7: sizes of their own for shadow maps and reflections (0.1.0-12)
+                                      // 8: zero times anything is zero (0.1.2-5)
   NSString* stamp = [NSString stringWithFormat:@"%u %@ %@ msl%u", kRecordVersion, dev.name,
                                                NSProcessInfo.processInfo.operatingSystemVersionString, kMslLayout];
   NSFileManager* fm = NSFileManager.defaultManager;
@@ -4018,6 +4702,10 @@ void SetLiveUpscaling(bool metalFx, float resolutionScale) {
 }
 void SetLiveShadowScale(float scale) { g_liveShadow = scale; }
 void SetLiveReflectionScale(float scale) { g_liveReflection = scale; }
+void SetLiveLook(const std::string& look, const std::string& lookTable) {
+  std::lock_guard<std::mutex> l(g_liveLookMu);
+  g_liveLook = {look, lookTable}, g_liveLookSet = true;
+}
 void SetLiveAnisotropy(uint32_t anisotropy) { g_liveAniso = std::max(1u, anisotropy); }
 void SetLiveMipmaps(bool extend) { g_liveMips = extend ? 2 : 1; }
 void SetLivePacing(bool frameBuffer, bool tripleBuffer, bool holdLate) {
@@ -4060,11 +4748,20 @@ MetalPresentStats GetMetalStats() {
   s.texUploads = g_work.texUploads.load();
   s.texUploadBytes = g_work.texUploadBytes.load();
   s.indexedDraws = g_work.indexedDraws.load();
+  s.shadowsInPlace = g_work.shadowsInPlace.load();
+  s.shadowBreaks = g_work.shadowBreaks.load();
+  s.shadowCopies = g_work.shadowCopies.load();
+  s.worldDraws = g_work.worldDraws.load();
+  s.worldLeftOut = g_work.worldLeftOut.load();
+  s.worldIndices = g_work.worldIndices.load();
+  s.worldDrawn = g_work.worldDrawn.load();
+  s.worldUnjudged = g_work.worldUnjudged.load();
   s.indexConverts = g_work.indexConverts.load();
   s.indexBytes = g_work.indexBytes.load();
   s.presentUs = g_work.presentUs.load();
   s.presentBesideUs = g_work.presentBesideUs.load();
   s.depthKept = g_work.depthKept.load();
+  s.colorKept = g_work.colorKept.load();
   s.depthUnstored = g_work.depthUnstored.load();
   s.signals = g_work.signals.load();
   s.heldSignals = g_work.heldSignals.load();

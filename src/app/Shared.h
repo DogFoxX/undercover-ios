@@ -75,6 +75,22 @@ NSString* PSPlayTime(int64_t seconds);
 @property(nonatomic) BOOL skipStartScreen;
 @property(nonatomic) BOOL skipCareerVideos;
 @property(nonatomic) BOOL freeRoamMusic;  // src/runtime/free_music.h
+@property(nonatomic) BOOL musicCard;      // with it: the song's name on screen
+// Mods (src/runtime/mods.h, hd_textures.h), used from the next Play.
+@property(nonatomic, copy) NSString* overhaul;  // "off" | "directorsCut" | "reformed" | "exposed" (the one picked)
+- (NSString*)usedOverhaul;                       // the same, "off" while its files aren't built (Mods.h)
+// Most Wanted's driving physics (src/runtime/mw/): in place of the game's, whatever the overhaul.
+@property(nonatomic) BOOL mwPhysics;
+@property(nonatomic) BOOL hdUi;
+// Their options: each one's values, the default first (hdUiButtons: the connected controller's, until one is picked).
++ (NSDictionary<NSString*, NSArray<NSString*>*>*)modOptionValues;
+- (NSString*)modOption:(NSString*)name;
+- (BOOL)modOptionOn:(NSString*)name;
+- (void)setModOption:(NSString*)name to:(NSString*)value;
+// The GPU reads the mods' compressed pictures (an A17 Pro or newer); unpacked they would take too much memory.
+@property(class, nonatomic, readonly) BOOL hdSupported;
+// A file the build put in for HD UI (tools/build_ipa.py), nil if it was built without it.
++ (NSString*)modFile:(NSString*)name;
 // Cheats (src/runtime/cheats.h); from the launcher at Play, from the in-game menu at once.
 + (NSArray<NSString*>*)cheatNames;  // the switches, all off by default
 - (BOOL)cheat:(NSString*)name;

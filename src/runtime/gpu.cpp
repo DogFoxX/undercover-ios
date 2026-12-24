@@ -51,10 +51,10 @@ uint32_t g_intCallback = 0, g_intData = 0;
 std::mutex* g_intMu = new std::mutex;
 std::atomic<uint64_t> g_swaps{0};
 std::atomic<uint32_t> g_swapInterval{2};
-// The Frame Rate setting: frames a second the swaps are paced to. 30 and 60
-// go by the guest's vblanks (2 or 1 each frame, as the console's 30 fps did),
-// 48, 80 and 120 by the clock (and D3D's swap doesn't wait for a vblank then:
-// sub_82947D98, at the end). The game's speed doesn't depend on it: it turns
+// The Frame Rate setting: frames a second the swaps are paced to. 30 goes by
+// the guest's vblanks (2 each frame, as on the console), the others by the
+// clock (and D3D's swap doesn't wait for a vblank then: sub_82947D98, at the
+// end). The game's speed doesn't depend on it: it turns
 // each frame's real duration into game time (game_speed.cpp).
 std::atomic<uint32_t> g_fps{30};
 std::atomic<uint32_t> g_efficientUpTo{60};  // GpuSetEfficientUpTo
@@ -1394,7 +1394,7 @@ double SteadySeconds(std::chrono::steady_clock::time_point t) {
 }
 
 // Nudges a tick time toward the nearest screen refresh, by at most 0.5 ms a
-// tick: the guest's 60 Hz (and the 48/80/120 fps slots) settle onto the screen's
+// tick: the guest's 60 Hz (and the slots of 48 fps and up) settle onto the screen's
 // refreshes within a few frames and stay there, without a jump.
 std::chrono::steady_clock::time_point InStepWithDisplay(std::chrono::steady_clock::time_point t) {
   double vs = g_dispVsync.load(), r = g_dispRefresh.load();
@@ -1429,16 +1429,26 @@ void VblankThread() {
   ServiceThreadDone();
 }
 
+// Whether swaps at this rate go by the guest's vblanks, not the clock (PS_VBLANK_SWAP: 60 too, as to 0.1.1).
+bool SwapsByVblank(uint32_t fps) {
+  static const bool old = getenv("PS_VBLANK_SWAP") != nullptr;
+  return fps == 30 || (old && fps == 60);
+}
+
 // Holds a swap until its time has come.
 void PaceSwap() {
   gpu::PhaseTimer pace(gpu::kPhasePace);
   uint32_t fps = g_fps;
-  if (fps != 30 && fps != 60) {
+  if (!SwapsByVblank(fps)) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next{};
     auto period = std::chrono::nanoseconds(1000000000 / fps);
     auto now = clock::now();
     if (next.time_since_epoch().count() == 0 || now > next + 4 * period) next = now;  // first, or after a stall: from now
+    // At 60 a frame makes up for its own lateness, but a refresh that was missed stays missed: caught up on,
+    // it would leave one more finished frame waiting for the screen from then on, which is input lag.
+    if (fps == 60)
+      while (now - next > period / 2) next += period;
     if (next > now) StopWaitUntil(next);
     next = InStepWithDisplay(next + period);
     std::lock_guard<std::mutex> l(g_vblankMu);
@@ -1683,15 +1693,15 @@ GUEST_IMPORT(VdSwap) {
 }
 
 // D3D's Swap. The game presents with interval ONE, so each swap waits for a guest
-// vblank, and those come at 60 Hz: a 120 fps limit gave 60 (to 0.1.0-6), and 48 fps
-// swaps had to come at 60 Hz steps. At 48, 80 and 120 PaceSwap alone sets the pace:
+// vblank, and those come at 60 Hz: a 120 fps limit gave 60 (to 0.1.0-6), 48 fps swaps
+// had to come at 60 Hz steps, and at 60 (to 0.1.1) a frame a little late held the next
+// one up to a whole vblank. At 48 and up PaceSwap alone sets the pace:
 // the swap is made with the immediate interval, and with its threshold (how much of
 // a refresh may have passed, %: bits 23-29) at 100, or it would still wait
-// (sub_82947BE8). Both are the game's own again after it. 30 and 60 go by the vblanks.
+// (sub_82947BE8). Both are the game's own again after it. 30 goes by the vblanks.
 PPC_FUNC_IMPL(__imp__sub_82947D98);
 PPC_FUNC(sub_82947D98) {
-  const uint32_t fps = rt::GpuFrameRate();
-  if (fps == 30 || fps == 60) {
+  if (rt::SwapsByVblank(rt::GpuFrameRate())) {
     __imp__sub_82947D98(ctx, base);
     return;
   }
