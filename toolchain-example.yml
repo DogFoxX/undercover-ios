@@ -8,6 +8,11 @@ game:
   # Title Update 3: a zip with the title-update packages, or the package for the US disc itself.
   tu3: D:/Undercover/TU3.zip
 
+# Optional: the folder with HD UI's download, the zip as it came, from
+# github.com/Gxbbykko/Undercover-HD-User-Interface-Package (built into the app's packs). Leave this line
+# out to build the app without HD UI. The overhauls aren't needed here: the app installs those on the phone.
+mods: D:/Undercover/mods
+
 toolchains:
   ios_sdk: toolchain/sdk/iPhoneOS27.2.sdk       # from Xcode, with tools/extract_sdk.py
   xenonrecomp: toolchain/XenonRecomp             # git clone, commit ddd128b, with submodules

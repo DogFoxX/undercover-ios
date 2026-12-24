@@ -183,7 +183,7 @@ static NSString* Build(PSFoundMod* m, NSString* iso, BOOL (^progress)(double)) {
   [home setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];  // (it can be made again)
 
   // What it takes while it is built, with the world file Tri-City's pictures are in.
-  const uint64_t need = (uint64_t[]){50, 700, 1100, 2100}[m.mod] << 20;
+  const uint64_t need = (uint64_t[]){50, 700, 1100, 1700}[m.mod] << 20;
   NSNumber* space = nil;
   if ([home getResourceValue:&space forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil] && space.unsignedLongLongValue < need) {
     [fm removeItemAtPath:made error:nil];

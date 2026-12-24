@@ -60,7 +60,7 @@ device. They were made for the PC game; none of their programs are run.
 3. The app installs what it finds. Turn one on in **Settings → Game**: you can have all of them installed, but only one on
    at a time. Its parts and choices are under **Extra Options**.
 
-`RetexturedTriCity.rar` is optional and adds its city textures to Project Reformed; installing it takes about 2.2 GB of
+`RetexturedTriCity.rar` is optional and adds its city textures to Project Reformed; installing it takes about 1.8 GB of
 free space for a while. Undercover Exposed's Challenge Series needs the Challenge Series Expansion DLC. The overhauls'
 textures need an A17 Pro chip or newer.
 
@@ -76,7 +76,7 @@ Not everything of the PC mods is there: what their PC plugins do is only in wher
 
 ## Building your own IPA
 
-The IPA is built on Windows, without a Mac, from your own copy of the game: see
+The IPA is built on Windows, without a Mac, from your own copy of the game (and of HD UI, if you want it in): see
 [docs/BUILD.md](docs/BUILD.md).
 
 ## Credits

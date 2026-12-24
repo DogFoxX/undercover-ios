@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The build's settings: toolchain.yml (where the toolchains and the game are)
+"""The build's settings: toolchain.yml (where the toolchains, the game and the mods are)
 and version.yml (the app's version).
 
 toolchain.yml is looked for at the project root, or given with --toolchains. Copy
@@ -23,6 +23,7 @@ FFMPEG_URL = "https://github.com/FFmpeg/FFmpeg.git"
 PATHS = {
     "game.iso": ("the US Xbox 360 disc image (.iso)", None),
     "game.tu3": ("Title Update 3 (TU3.zip, or the TU package itself)", None),
+    "mods": ("the folder with HD UI's download", None),
     "toolchains.ios_sdk": ("the iPhoneOS SDK", "SDKSettings.json"),
     "toolchains.xenonrecomp": ("the XenonRecomp clone", "XenonRecomp"),
     "toolchains.ffmpeg": ("the FFmpeg clone", "configure"),
@@ -31,6 +32,7 @@ PATHS = {
                                                                                          "vcvars64.bat")),
     "toolchains.git_bash": ("Git for Windows' bash.exe", None),
 }
+OPTIONAL = {"mods"}  # (without it the app is built without HD UI)
 
 
 def _yaml(path):

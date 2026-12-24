@@ -1,7 +1,8 @@
 # Building the IPA
 
 The IPA is built on Windows, without a Mac. The build recompiles the game from your own
-copy of it, so it needs the game's disc image and Title Update 3 as well as the toolchains.
+copy of it, so it needs the game's disc image and Title Update 3 as well as the toolchains, and HD UI's download
+if the app is to have that mod.
 [HOW_IT_WORKS.md](HOW_IT_WORKS.md) explains what each step does.
 
 ## 1. Install the tools
@@ -50,17 +51,21 @@ python tools/extract_sdk.py Xcode_27.2.xip toolchain/sdk
 
 That makes `toolchain/sdk/iPhoneOS27.2.sdk`.
 
-## 3. The game
+## 3. The game and HD UI
 
 - **The disc image**: the US Xbox 360 disc of Need for Speed Undercover as an `.iso` (Title ID
   `45410876`, Media ID `37D3322A`), dumped from your own disc.
 - **Title Update 3**: `TU3.zip` with the title-update packages, or just the package for the
   US disc.
+- **A mods folder** (optional) with the download of
+  [HD UI](https://github.com/Gxbbykko/Undercover-HD-User-Interface-Package), its zip as it comes. The build makes it into
+  the app's packs. No part of it is in this repo; `assets/mods/` is ignored by git, so it is a good place. Other
+  files in the folder are left alone.
 
 ## 4. toolchain.yml
 
 Copy `toolchain-example.yml` to `toolchain.yml` at the project root and set where each of
-the above is. Relative paths are relative to the file itself. `toolchain.yml` isn't
+the above is. `mods` can be left out: the app is then built without HD UI. Relative paths are relative to the file itself. `toolchain.yml` isn't
 committed. A toolchain file kept elsewhere is passed with `--toolchains <file>`.
 
 ## 5. version.yml
@@ -98,14 +103,11 @@ The steps, in order:
 4. `tools/recomp.py`: the program recompiled to C++, in `out/recomp/ppc`
 5. `tools/build_guest.py`: that code compiled for arm64
 6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder (with a few changes, listed in that file), and its MP3 decoder for the mods' sounds
-7. The app, linked and packed into the IPA
+7. `tools/gen_hdui.py`: HD UI's packs, to `out/mods/app` (when `mods` is set)
+8. The app, linked and packed into the IPA
 
-The mods need nothing from you here:
-
-- The overhauls are never in the IPA: the app makes them on the phone from the player's own downloads (`src/modbuild`).
-- MW Physics and Music in Free Roam are code of the app.
-- HD UI is only in the IPA if its files are in `out/mods/app` (`hdui.pak`, `buttons_xbox.pak`, `buttons_ps.pak`). The scripts
-  that make them aren't in the repo. Without them the build says so and goes on, and the app doesn't show HD UI.
+The other mods need nothing here. The overhauls are never in the IPA: the app makes them on the phone from the player's
+own downloads (`src/modbuild`). MW Physics and Music in Free Roam are code of the app.
 
 The app builds the game's shaders before its first start, from a list (`assets/pipelines.txt`). What
 a phone met beyond that list is in `cache/pipelines.bin`, in the app's folder in the Files app. Put that

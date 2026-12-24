@@ -3,8 +3,8 @@
 
   python tools/build_ipa.py [--toolchains <toolchain.yml>] [--version <x.y.z>]
 
-toolchain.yml (at the project root unless --toolchains) says where the toolchains and
-the game are: see toolchain-example.yml and docs/BUILD.md. The version is
+toolchain.yml (at the project root unless --toolchains) says where the toolchains, the
+game and the mods are: see toolchain-example.yml and docs/BUILD.md. The version is
 --version's, else version.yml's.
 
 Each step is skipped while what it makes is newer than what it reads:
@@ -14,7 +14,8 @@ Each step is skipped while what it makes is newer than what it reads:
   4. tools/recomp.py: the game's code recompiled to C++ (out/recomp/ppc)
   5. tools/build_guest.py: that code compiled for arm64 (out/guest/ios/libguest.a)
   6. tools/build_ffmpeg.py: FFmpeg's XMA decoder (out/ffmpeg/ios/libffxma.a)
-  7. the app (src/), linked with those, and packed into the IPA
+  7. tools/gen_hdui.py: HD UI's packs, from its download (out/mods/app)
+  8. the app (src/), linked with those, and packed into the IPA
 """
 import argparse
 import concurrent.futures as cf
@@ -30,6 +31,7 @@ import time
 import zipfile
 
 import config
+import gen_hdui
 
 ROOT = config.ROOT
 MIN_IOS = "18.0"  # (Game Mode, iOS 18: iOS only grants it to apps built for 18 or later)
@@ -42,7 +44,7 @@ SOURCES = ["src/core", "src/app", "src/runtime", "src/runtime/mw", "src/modbuild
 FFMPEG_LIB = os.path.join(ROOT, "out", "ffmpeg", "ios", "libffxma.a")
 GUEST_LIB = os.path.join(ROOT, "out", "guest", "ios", "libguest.a")
 PATCH = os.path.join(ROOT, "recomp", "xenonrecomp.patch")
-MOD_FILES = ["hdui.pak", "buttons_xbox.pak", "buttons_ps.pak"]  # (HD UI; the overhauls are built on the device, src/modbuild)
+MOD_FILES = ["hdui.pak", "buttons_xbox.pak", "buttons_ps.pak"]  # (tools/gen_hdui.py; the overhauls are built on the device, src/modbuild)
 EXE = ".exe" if os.name == "nt" else ""
 
 
@@ -183,7 +185,7 @@ def write_stamp(stamp, sig):
 
 
 def step(n, title):
-    print(f"\n== {n}/7 {title}", flush=True)
+    print(f"\n== {n}/8 {title}", flush=True)
 
 
 def tool(script, tc, *args):
@@ -299,7 +301,11 @@ def main():
     version = config.version(a.version)
     tc = config.load(a.toolchains)
     for key in config.PATHS:  # (all of them now, rather than an hour in)
-        tc.path(key)
+        if key not in config.OPTIONAL or tc.get(key):
+            tc.path(key)
+    hd_ui = bool(tc.get("mods"))
+    if hd_ui:
+        gen_hdui.find_mod(tc.path("mods"))
     clang = os.path.join(tc.llvm, "clang++" + EXE)
     t0 = time.time()
     print(f"Undercover {version}, with {tc.file}")
@@ -316,7 +322,12 @@ def main():
     tool("build_guest.py", tc, "--target", "ios")
     step(6, "FFmpeg's XMA decoder")
     tool("build_ffmpeg.py", tc, "--target", "ios")
-    step(7, "the app")
+    step(7, "HD UI")
+    if hd_ui:
+        tool("gen_hdui.py", tc)
+    else:
+        print("left out: 'mods' isn't set in the toolchain file")
+    step(8, "the app")
     builds_dir = os.path.join(ROOT, "builds")
     os.makedirs(builds_dir, exist_ok=True)
     extra, includes = runtime_paths(tc)
@@ -361,13 +372,8 @@ def main():
     # the shaders and pipelines the game uses, built at its first start (tools/pipeline_list.py)
     subprocess.run([sys.executable, os.path.join(ROOT, "tools", "pipeline_list.py"), "build"], check=True)
     shutil.copy(os.path.join(ROOT, "out", "pipelines.bin"), app_dir)
-    # HD UI's files, made from its download (left out of the app when they aren't there)
-    for name in MOD_FILES:
-        pack = os.path.join(ROOT, "out", "mods", "app", name)
-        if os.path.exists(pack):
-            shutil.copy(pack, app_dir)
-        else:
-            print(f"no out/mods/app/{name}: the app is built without it")
+    for name in MOD_FILES if hd_ui else ():
+        shutil.copy(os.path.join(ROOT, "out", "mods", "app", name), app_dir)
     for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
     with open(os.path.join(app_dir, "Info.plist"), "wb") as f:
