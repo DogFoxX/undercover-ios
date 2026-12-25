@@ -460,6 +460,11 @@ bool ImportProfile(const std::string& saveDir, const Profile& staged, ImportMode
   // (a zip from before 0.1.0 b3 has no sessions: the ones that are there stay)
   if (replace && !Played(info) && ReadInfo(there->dir, &now)) info.rest = now.rest;
   if (!WriteInfo(staged.dir, info)) return Fail(err, "The profile couldn't be written.");
+  // (and one from 0.1.3-14 or before has no settings: the same)
+  if (replace && !fs::exists(fs::path(staged.dir) / kProfileSettings, ec) && fs::exists(dir / kProfileSettings, ec)) {
+    fs::copy_file(dir / kProfileSettings, fs::path(staged.dir) / kProfileSettings, ec);
+    if (ec) return Fail(err, "The profile's settings couldn't be kept.");
+  }
   if (replace) {
     fs::remove_all(aside, ec);
     fs::create_directories(Replaced(saveDir), ec);

@@ -471,8 +471,8 @@ static UIStackView* PSFact(NSString* caption, UILabel* value) {
 
 - (void)confirmDefaults {
   PSAlert* a = [[PSAlert alloc] initWithTitle:@"Reset all settings?"
-                                      message:@"Every tab goes back to its defaults, with cheats off. Your profiles, saves, game, "
-                               @"update and DLC stay as they are."];
+                                      message:@"Every tab goes back to its defaults, with mods and cheats off. Other profiles keep their Game, "
+                               @"Controls and Cheats settings. Your profiles, saves, game, update and DLC stay as they are."];
   [a add:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
   __weak PSLauncher* weakSelf = self;
   [a add:@"Reset" style:UIAlertActionStyleDestructive handler:^{
@@ -606,7 +606,6 @@ static std::string fs_name(const std::string& path) {
 }
 
 - (void)refresh {
-  [self showHero];
   // ISO: first US .iso at the top level of the app's root wins.
   _iso = ps::GameIsoInfo();
   _rejected.clear();
@@ -623,6 +622,12 @@ static std::string fs_name(const std::string& path) {
   if (![self.presentedViewController isKindOfClass:PSGame.class]) ps::PrepareProfiles(PSStd(PSSaveDir()));
   _profiles = ps::ListProfiles(PSStd(PSSaveDir()));
   _active = ps::ActiveProfile(PSStd(PSSaveDir()));
+  if (![self.presentedViewController isKindOfClass:PSGame.class]) {
+    NSMutableArray<NSString*>* dirs = [NSMutableArray array];
+    for (const ps::Profile& p : _profiles) [dirs addObject:PSNS(p.dir)];
+    [PSSettings.shared useProfile:_active.folder.empty() ? nil : PSNS(_active.dir) of:dirs];
+  }
+  [self showHero];  // (the overhaul is the profile's)
   _dlc = ps::ScanDlc(PSStd(PSDlcDir()));
   _tuPath = rt::FindTitleUpdateFile(PSStd(PSRoot()));
   _applied = rt::ReadAppliedTitleUpdate(PSStd(PSAppliedTuDir()));
@@ -1781,12 +1786,90 @@ static NSString* PSModSetting(PSMod mod) { return @[ @"directorsCut", @"reformed
                              page:@"nfsmods.xyz/mod/7339"
                              link:nil
                                on:st.mwPhysics
-                          enabled:YES
+                          enabled:!st.usesProStreet
                          onChange:^(BOOL on) { st.mwPhysics = on; }]];
   if (UIStackView* o = st.mwPhysics ? [self extraOptions:@"mwPhysics" in:s] : nil) {
     [self optionToggle:@"Rivals Too" help:nil name:@"mwRivals" in:o];
     [self optionToggle:@"Police Too" help:nil name:@"mwPolice" in:o];
     [self optionToggle:@"Rev Limiter" help:@"The engine cuts out at the red line, as in Most Wanted" name:@"mwRevLimiter" in:o];
+  }
+  if (![PSSettings modFile:@"prostreet.dat"]) return;  // (tools/gen_prostreet.py; src/runtime/prostreet.h)
+  [s addArrangedSubview:[self divider]];
+  const BOOL overhaul = ![st.usedOverhaul isEqualToString:@"off"], on = st.usesProStreet;
+  UIView* row = [self toggle:@"ProStreet"
+                        help:overhaul ? @"Your car, rivals and the police drive as in Need for Speed ProStreet. Not together with an overhaul"
+                                      : @"Your car, rivals and the police drive as in Need for Speed ProStreet: its engine, gearbox, suspension, steering and tyres. For the "
+                                        @"game's own and the DLC's cars. A few cars that ProStreet has nothing for keep the game's own handling"
+                          on:on
+                      action:nil];
+  __weak PSLauncher* weakSelf = self;
+  [self onSwitch:row do:^(BOOL picked) {
+    st.proStreet = picked;
+    [st save];
+    [weakSelf changeTab];
+  }];
+  if (overhaul || st.mwPhysics) [self grey:row];
+  [s addArrangedSubview:row];
+  if (UIStackView* o = on ? [self extraOptions:@"proStreet" in:s] : nil) {
+    const BOOL views = [st modOptionOn:@"proStreetViews"];
+    UIView* cameras = [self toggle:@"Camera Views" help:@"ProStreet's camera angles, with its sense of speed" on:views action:nil];
+    [self onSwitch:cameras do:^(BOOL picked) {
+      [st setModOption:@"proStreetViews" to:picked ? @"on" : @"off"];
+      [st save];
+      [weakSelf changeTab];
+    }];
+    [o addArrangedSubview:cameras];
+    if (views)
+      [o addArrangedSubview:[self mod:@"Centered Hood Cam"
+                                 help:@"Puts the hood camera in the middle of the car. ProStreet has it at the driver's side"
+                                 from:@"ArdaCsknn"
+                                 page:@"nfsmods.xyz/mod/1127"
+                                 link:nil
+                                   on:[st modOptionOn:@"proStreetHood"]
+                              enabled:YES
+                             onChange:^(BOOL hood) { [st setModOption:@"proStreetHood" to:hood ? @"on" : @"off"]; }]];
+    [self optionToggle:@"Shift Camera" help:@"The camera moves closer and falls back as the car changes gear" name:@"proStreetShift" in:o];
+    [o addArrangedSubview:[self mod:@"Steering Input Fix"
+                               help:@"The wheels follow the stick evenly and at once. ProStreet's own steering is softer near the middle"
+                               from:@"Jammygamer"
+                               page:@"nfsmods.xyz/mod/7420"
+                               link:nil
+                                 on:[st modOptionOn:@"proStreetSteering"]
+                            enabled:YES
+                           onChange:^(BOOL fix) { [st setModOption:@"proStreetSteering" to:fix ? @"on" : @"off"]; }]];
+    // ProStreet's driving aids, for the player's car.
+    [self optionToggle:@"ABS" help:@"Keeps the wheels from locking as you brake" name:@"proStreetAbs" in:o];
+    [self optionToggle:@"Stability Control" help:@"Holds the car back from spinning" name:@"proStreetStability" in:o];
+    [self optionToggle:@"Traction Control" help:@"Keeps the wheels from spinning as you accelerate" name:@"proStreetTraction" in:o];
+    // Two mods' values for the cars, one at a time.
+    NSString* profile = [st modOption:@"proStreetProfile"];
+    const BOOL noob = [profile isEqualToString:@"noob"], sharp = [profile isEqualToString:@"sharp"];
+    [o addArrangedSubview:[self divider]];
+    [o addArrangedSubview:[self mod:@"Noob's Handling"
+                               help:@"Faster, more precise steering and more grip. Its author drives it without stability and traction control"
+                               from:@"NoobSolid26"
+                               page:@"nfsmods.xyz/mod/6557"
+                               link:nil
+                                 on:noob
+                            enabled:!sharp
+                           onChange:^(BOOL pick) { [st setModOption:@"proStreetProfile" to:pick ? @"noob" : @"off"]; }]];
+    if (UIStackView* n = noob ? [self extraOptions:@"noob" in:o] : nil) {
+      [self option:@"AI Difficulty" name:@"noobAi" names:@[ @"Normal", @"Hard", @"Extreme" ] in:n];
+      [n addArrangedSubview:PSHelp(@"How well tuned rivals' cars are at least. Extreme: fully")];
+      [self option:@"Surface Grip" name:@"noobGrip" names:@[ @"1.1", @"1.0 (Game)" ] in:n];
+      [self option:@"Damage" name:@"noobDamage" names:@[ @"Normal", @"Hardcore" ] in:n];
+      [n addArrangedSubview:PSHelp(@"How much a battered car loses speed and grip")];
+      [self optionToggle:@"2x Faster Shifting" help:nil name:@"noobFastShift" in:n];
+    }
+    [o addArrangedSubview:[self divider]];
+    [o addArrangedSubview:[self mod:@"Sharp Driving"
+                               help:@"Cars turn in at once and feel more nervous. Drifts need careful steering"
+                               from:@"Silver Racer"
+                               page:@"nfsmods.xyz/mod/2175"
+                               link:nil
+                                 on:sharp
+                            enabled:!noob
+                           onChange:^(BOOL pick) { [st setModOption:@"proStreetProfile" to:pick ? @"sharp" : @"off"]; }]];
   }
 }
 
@@ -2817,7 +2900,7 @@ static int PSCopyStatus(int what, int stage, copyfile_state_t state, const char*
 
 - (void)confirmDelete:(const ps::Profile&)p {
   PSAlert* a = [[PSAlert alloc] initWithTitle:[NSString stringWithFormat:@"Delete %@?", PSNS(p.name)]
-                                      message:@"This also deletes its alias and careers. It can't be undone."];
+                                      message:@"This also deletes its alias, careers and settings. It can't be undone."];
   [a add:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
   __weak PSLauncher* weakSelf = self;
   auto who = std::make_shared<ps::Profile>(p);

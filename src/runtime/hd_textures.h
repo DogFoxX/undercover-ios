@@ -27,6 +27,8 @@ bool OtherPictures(const TexturePacks& packs);
 void ReadPictures(const TexturePacks& packs);
 uint32_t ShowPictures();
 void PicturesFrame();
+// How strong the light of Undercover Exposed's street lamps is (1: as the mod has it). The game's main thread.
+void SetLampStrength(float strength);
 std::string PicturesShown();  // (for a check: how many of each pack)
 
 // Project Reformed's packs for its parts Textures and Lighting and its choices ("": what it has anyway; the names are

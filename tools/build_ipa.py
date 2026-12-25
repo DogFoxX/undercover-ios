@@ -15,7 +15,8 @@ Each step is skipped while what it makes is newer than what it reads:
   5. tools/build_guest.py: that code compiled for arm64 (out/guest/ios/libguest.a)
   6. tools/build_ffmpeg.py: FFmpeg's XMA decoder (out/ffmpeg/ios/libffxma.a)
   7. tools/gen_hdui.py: HD UI's packs, from its download (out/mods/app)
-  8. the app (src/), linked with those, and packed into the IPA
+  8. tools/gen_prostreet.py: the ProStreet handling, from ProStreet's own files (out/prostreet)
+  9. the app (src/), linked with those, and packed into the IPA
 """
 import argparse
 import concurrent.futures as cf
@@ -32,6 +33,7 @@ import zipfile
 
 import config
 import gen_hdui
+import gen_prostreet
 
 ROOT = config.ROOT
 MIN_IOS = "18.0"  # (Game Mode, iOS 18: iOS only grants it to apps built for 18 or later)
@@ -40,10 +42,11 @@ CPU = "apple-a12"  # (the oldest CPU iOS 18 runs on; clang's default for iOS is 
 BUNDLE_ID = "com.undercover.ios"
 APP = "Undercover"
 FRAMEWORKS = ["UIKit", "Foundation", "QuartzCore", "CoreGraphics", "UniformTypeIdentifiers", "Metal", "MetalFX", "GameController", "CoreMotion", "CoreHaptics", "AudioToolbox", "AVFAudio"]
-SOURCES = ["src/core", "src/app", "src/runtime", "src/runtime/mw", "src/modbuild", "src/gpu", "src/gpu/metal"]
+SOURCES = ["src/core", "src/app", "src/runtime", "src/runtime/mw", "src/runtime/prostreet", "src/modbuild", "src/gpu", "src/gpu/metal"]
 FFMPEG_LIB = os.path.join(ROOT, "out", "ffmpeg", "ios", "libffxma.a")
 GUEST_LIB = os.path.join(ROOT, "out", "guest", "ios", "libguest.a")
 PATCH = os.path.join(ROOT, "recomp", "xenonrecomp.patch")
+PROSTREET = os.path.join(ROOT, "out", "prostreet")
 MOD_FILES = ["hdui.pak", "buttons_xbox.pak", "buttons_ps.pak"]  # (tools/gen_hdui.py; the overhauls are built on the device, src/modbuild)
 EXE = ".exe" if os.name == "nt" else ""
 
@@ -185,7 +188,7 @@ def write_stamp(stamp, sig):
 
 
 def step(n, title):
-    print(f"\n== {n}/8 {title}", flush=True)
+    print(f"\n== {n}/9 {title}", flush=True)
 
 
 def tool(script, tc, *args):
@@ -306,6 +309,9 @@ def main():
     hd_ui = bool(tc.get("mods"))
     if hd_ui:
         gen_hdui.find_mod(tc.path("mods"))
+    prostreet = bool(tc.get("prostreet.port") and tc.get("prostreet.dlc"))
+    if prostreet:
+        gen_prostreet.find(tc)
     clang = os.path.join(tc.llvm, "clang++" + EXE)
     t0 = time.time()
     print(f"Undercover {version}, with {tc.file}")
@@ -327,7 +333,12 @@ def main():
         tool("gen_hdui.py", tc)
     else:
         print("left out: 'mods' isn't set in the toolchain file")
-    step(8, "the app")
+    step(8, "ProStreet handling")
+    if prostreet:
+        tool("gen_prostreet.py", tc)
+    else:
+        print("left out: 'prostreet' isn't set in the toolchain file")
+    step(9, "the app")
     builds_dir = os.path.join(ROOT, "builds")
     os.makedirs(builds_dir, exist_ok=True)
     extra, includes = runtime_paths(tc)
@@ -339,6 +350,9 @@ def main():
         for f in sorted(os.listdir(os.path.join(ROOT, d))):
             if f.endswith((".cpp", ".mm")):
                 srcs.append(os.path.join(ROOT, d, f))
+    if prostreet:
+        extra += [os.path.join(PROSTREET, f) for f in sorted(os.listdir(PROSTREET)) if f.endswith(".cpp")]
+        includes += [PROSTREET, os.path.join(ROOT, "src", "runtime", "prostreet")]
     srcs += extra
     objs = []
     with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
@@ -374,6 +388,8 @@ def main():
     shutil.copy(os.path.join(ROOT, "out", "pipelines.bin"), app_dir)
     for name in MOD_FILES if hd_ui else ():
         shutil.copy(os.path.join(ROOT, "out", "mods", "app", name), app_dir)
+    if prostreet:
+        shutil.copy(os.path.join(PROSTREET, "prostreet.dat"), app_dir)
     for svg in glob.glob(os.path.join(assets, "icons", "*.svg")):  # the touch controls' icons
         shutil.copy(svg, os.path.join(app_dir, os.path.basename(svg)))
     with open(os.path.join(app_dir, "Info.plist"), "wb") as f:

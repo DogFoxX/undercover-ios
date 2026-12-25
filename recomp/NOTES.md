@@ -66,6 +66,12 @@ Queue: arrays for the two frames in flight, by the index at `+0x34`: entries wri
 - `82750DB8` (main thread, called by `82750AD0` once a frame for each query of the frame before): waits for an occlusion query's count, in a loop around D3D's GetData, `82941810` (r3 the query, 1 = not there yet). Since 0.1.1-1 the queries aren't begun, so it never waits (`src/runtime/waits.cpp`). The queries (36, table `836D9E10`, on: byte +1752) are the in-game adverts': begun and ended around their draws in `82753520` (`82750988`, `82750A00`), read only by `8274FEE8` for the ad client's impressions.
 - `827774D8`: the sun's glare, min(1, samples / 1024). Its GetData (`82777040`) doesn't wait: not there yet = the strength stays.
 
+## Start screen (`src/runtime/startup.cpp`)
+
+- `XenonBootFlowStateManager` (vtable `82114DD0`, update `824EAE98`): +4 its state: 28 EA logo, 21, 22 Start screen, 16 after START; +97 set once the prompt is shown.
+- The Start screen isn't an FEng package but `OVERLAY_1` of the second UI. Its prompt comes with the command `ShowPressStart` (text at `82101E58`), sent through `8248A140` (r3 the screen, r4 the command), about 4 s after state 22 begins. START before that does nothing.
+  Its three senders (`82421F88`, `82443E00`, `824EAE98`) use the same text, so the hook compares the address.
+
 ## Cheats (`src/runtime/cheats.cpp`)
 
 Found from the game's strings, its Lua bindings and its tables. The addresses are functions unless they say otherwise.
@@ -201,14 +207,43 @@ Hooked by `src/runtime/mods.cpp` (databases, texts) and `hd_textures.cpp` (pictu
 - **Body**: `[chassis+88]`, table `8213E650`: inertia +112 to +120, mass +140; `826D3B60` sets the mass (f1), `826D4A80` the inertia (r4).
 - **Colour tables**: `82752DB0`, `82752D28`, `827528E8`, `82752B30`; the fourth slot is tinted from +44.
 
+## What the game works out from the records and keeps (`mods_effects.cpp`)
+
+- **Effects** (class `emitterdata` B30B18AF): an emitter's object is made once, when first shown (`8277D988`: r3 object, r4 record); `8277B858` makes its
+  curves of colour (at +16, four floats a step, R G B A) and size from the record; `8277BAF8` multiplies the colours by r4 (smoke, by the scene's light).
+- **Car materials** (407B81C8): list at `831BAF3C` (+0 next, +12 numbers, +32 key); `82735020(numbers, key)`; the game does all in `827372D8`. A car part's
+  paint is mixed from two of them by `828E31A8` (copy `828E37D8`; a material's end `82735FC8`).
+- **Light flares** (C7C5806D): `82738CB8` makes the table when `831A9974` isn't 0.
+- **World materials** (`shader_parameters` 85A7698F and others): `827434C0(reference, material)`; the reference is at +16 of an object whose +128 is the
+  material; its end `8278B650`. `render_param_car_lighting` (F6D7D6F5) is never used.
+- **The nitrous flame** (`emcar_nos_fire` 78F47BF0, `emcar_nos_fire2` FB75C5EE; four colours from +268 of the values) is a strip drawn by `82774FD8`, a piece at a
+  time by `8277A488` (r4: corners, colours at +128). It packs A<<24|B<<16|G<<8|R and the second reads bytes: on this processor red and opacity, green and blue
+  change places. So the console's own flame isn't in its data's colours.
+- Read from the live record each time: police box-ins `82242DC8`, patrols `82223128`, a race's song `82271680`, the route's colour `82780DF8`.
+- `zone_visual_style`: AmbientColour, SpecularColour, SunColour light the world by night, `SHColour` only the cars.
+
 ## Undercover Exposed's rest (map, vinyls, lights, challenge series; prototypes in `out/`)
 
 - **Cars' lights**: `82898938` draws a car's flares (r3 the car's render object: box +0x370 and +0x380, x forward; ground position +1008, collider +1216, lights on +21264, broken +21268, connection +1092, and its kind at `[connection+0xE44]`:
+- **Quads** (`[832AABA8]+104`): two lists, +220 the one written now, +216 the one drawn; `82779828` changes them over, in the 3D view's routine `8275E1F0` before `828A1D60` (the flares of all cars, r3 the view `836D89F0`). +132 the layer they go into.
+- **Which cars have flares**: `828A1D60` goes through `[837CF36C+4]`, `[+12]` of them: +36 state (3: there), +96 hidden, +64 the render object, vtable +28 its matrix (r4: where to). The car the camera is in (hood, bumper) is left out.
+- **The ground under a point**: `8290F008` (r3 a 72-byte search: three corners, +12 how far above it begins, +48 the plane, +64 found; r4 a collider or 0 for the whole world, r5 the point as -y, z, x, r6 keep the face if the point is over it).
+  With a collider the point is first moved into its box. `8290F4B0` does that and goes on with the last plane if there is nothing.
+- **Chase camera**: `8232F8E0` (r3 it, f1 seconds), by default `8232EDF8`: +208 the car as it sees it (+32 place, +48 axes), eye and aim in the car's space at +328 and +332 (x, y, z at +0, +44, +88), +480 what the views' values come to. Look-at matrix `823C46A0`
+  (a column an axis, the last row the place), then shaking `8262CF00` and `823302C0`, walls and ground `8231EC20` and `8231E630`, and `8231B5A8` hands it on. `823C4C40` turns such a matrix back, for axes of length 1 only. Sine `822FA998` (r3 65536 a turn; five terms: 1.0000036 at most).
+- **Dodge effect**: `82332398` (r3 the effect, f1 seconds, r8 the camera's car, the caller's stack +84 the camera's upward direction, which it adds to). Class `cameradodge` `24247EE2`, record in use `8377C6C4` (+4 its values): +4 Enable (0 on the disc),
+  +8, +C speed differences, +10, +14 gaps, +18 the gap of full effect.
   0 player, 1 online, 2 rival, 3 police, 4 traffic). Quads: renderer `[[832AABA8]+104]`, begin `8277ADB8`, texture `8277ABB8`, quad `8277A488` (made by `82760DE0`, colour RRGGBBAA), end `8277AF28`. Ground height `8290E278`.
 - **`SunHazeSize`** is an exponent: 15-100 in the game, higher is smaller, 0 draws black.
 - **Vinyls**: `828BC908` (r3 table, r4 name's hash) finds one's place and size in `VINYLS.BIN`. Tables `831C3E94` (the disc's, 1051 entries at `830F8478`) and `831C3E8C` (the challenge pack's): 12-byte entries sorted by hash; places in steps of 2048.
 - **Hint pictures**: `823B1AF0` finds an entry of `DYNTEX.BIN` by name (r3 name, r4 list, r5 count, r7 stride); loader `831B9FA0`.
 - **Map sections**: list in chunk `34110` of `L8R_MW2.BUN`, 92 bytes each: +8 number, +20 place in `STREAML8R_MW2.BUN`, +24 and +32 size unpacked, +28 packed. Solids `80134010`, places `80034100` (infos 72 bytes with 4 solid keys, instances 96 bytes).
+- **D3D's constants**: `8292ABF8` (r3 the device) tells the GPU what it owes before a draw: +0, +8 vertex and pixel constants (a bit for four, the first the highest; copies at +1920 and +6016), then +16 states, of which `001E0000` the shaders (`8293F848`),
+  with their own numbers. `82754110` draws a part (r3: +0 the part, +36 its place, +184 its piece: +16 parts, +32 and +48 its box), `8263B968` is the draw itself (r4 the device).
+- **The cones of light** (material `170E6EBF`): pixel shader `ECFDB98636CDC222`, opacity = texture * c247.y (3) * |view . normal| ^ 4.3; c32 the camera seen from the piece.
+- **What casts shadows**: asked of each placed object as a whole. `82857B18` (r4 view, r5 what it wants; 0x200: casters) goes through what a view sees; an instance (+12 its flags) casts with `40000000`, or with `100000` or `200000` and
+  without `04000000`. `8276DAB8` then takes all parts of the piece (256 bytes each, count `[[model]+16]`), `82746140` puts one on the view's list (r5 part: +56 flags, +232 material; pass flags on the caller's stack +84: `10000` casters),
+  `82754110` draws it. Views 15 to 17 are the near, middle and far map, techniques 18 to 20 their kinds. What a view sees goes by the instance's box (+0, +16), not by the mesh.
 - **A solid's mesh**: PC `134900-134903` -> `134D00-134D03`. Which vertex layout the 360 has goes by material and PC stride. A piece's index data can hold a second, shorter list after the main one (count at word 16 of the 256-byte record).
 - **Animated textures**: `B3312004` in a texture pack: name, key, u8 frames, u8 fps, u8 time base, then 12 bytes a frame.
 - **`GLOBALB.LZC` is read straight from `00GLOBAL.BIN`**, never asked for as a loose file: change its place and size in the list. The challenge pack brings its own copy.
@@ -219,7 +254,17 @@ Hooked by `src/runtime/mods.cpp` (databases, texts) and `hd_textures.cpp` (pictu
 - **Light and lamps**: environment `831C3210` (`SunColour` +96), updated by `828AAE30`; a look's name `82880370`, the zone at a place `8254BB68`; its blend `[+12]`: +4 target, +8 now, +12 last time, +20 seconds; `828AB120` its speed, `8288E878` begins a
   change. Game state `832D0D68` (6 driving). A car's lights: packet +224 to +236 (`828A70B0`), then car +21264 on, +21268 broken. Lamp glass `82897460`; the five effects that draw it `827863E0`, `82786510`, `827868D8`, `82786AD0`, `82786CC8`:
   piece flag `40000000`, draw flags +21704 `200000` brakes, `100000` headlights.
+- **Street lamps' cones** (World Map Patch): a part whose +232 is `170E6EBF`, as `82746140` puts it on a view's list: r5 the part, r6 the object, on the stack +84 the view's flags, +92 the object's matrix (rows at 0, 16, 32, place at 48).
+  Its vertices: part +28 (address), +36 (bytes), +40 (stride, low byte), place first (3 floats); the top is the lamp, half the width across the radius. Its picture: `[[r6+44] + 12 * byte part+192]`, `9FDC9792` blue, `A88497A6` orange.
+- **A view's matrices**: `823C8678` (r4 the view: +4 which, 1 the picture; +64 its camera, place at +64) writes world to clip at r3 +192, before the frame's draws. The car's matrix read then is the one it is drawn with.
+- **Districts' looks**: `828AAE30` asks for the district at the camera's place, its look's name, or the default look `EEC2271A` (daylight). A new district is only looked up once the running change is done; a jump of the camera changes it at once.
+  UCE's nights: `night_1` to `_7` and, in districts 7 and 17, `night_audition`.
+  A camera (`[836D8A30]` +64) over 10 m from where it was when last asked (`837B9860`) gets the due look at once, also in the middle of a change.
+- **A car's fade by distance**: +22584 of its render object, 1 to 0 from about 165 to 200 m.
+- **Drawing states**: `82755B30` sets a depth and blend state (r3: byte +5 depth test, +6 depth write; r4 context, +36 the one that is on; r5 all of it), `82747CE8` all of a pass's (its state at `[[pass+64]]+8`), `8274C8E8` draws a piece of quads (r3, +164 its texture).
+- **A car's texture on its own** (packed pieces of `TEXTURES.BIN`): record of 89 bytes, name (length at +88), its platform part always at 0x7C (format word at 0x90), the picture at 0x1000 (PC: format at 0x88, picture at 0x100).
 - **Music**: `NFS09RC.MPF` (map) and `.MUS` in `05SOUND.BIN` and `06SOUND.BIN`, read straight from there. Event ids `08xxxxxx` are the 24-bit id in the map's events. Layouts: `src/modbuild/music.cpp`. Streamed music may be XAS (codec 4).
+  The `.MUS`'s list (28 bytes each from +40: +4 number << 16, +8 its header's place / 16, +12 the song's place / 128) must go by place: `8297CC38` takes the first entry whose place isn't before the one wanted. `8297BF00` finds one by number, in any order.
 
 ## MW Physics (vehicle behaviours)
 
@@ -236,6 +281,40 @@ Hooked by `src/runtime/mods.cpp` (databases, texts) and `hd_textures.cpp` (pictu
 - Interfaces are looked up by `824F1668` (object, key). Time of the simulation: `8327A1E8`. A collision's flags: +28 (type in the top 3 bits, `10000000` and `04000000`: A and B can't move).
 - An attribute record: +12 parent, +16 name's hash, +24 its layout. `car_tuning`'s: TENSOR_SCALE 0, TRACK_WIDTH 2580, SECTION_WIDTH 2620, RIM_SIZE 2628, ASPECT_RATIO 2676, WHEEL_BASE 2688, MASS 2816, FRONT_AXLE 2844.
 - PlayerSettings has a table at +0: its fields are 4 later than on the PC.
+
+## ProStreet handling (`src/runtime/prostreet`, `tools/gen_prostreet.py`)
+
+ProStreet's addresses are marked PS. Its image is at `90000000` here (+`0E000000`), only the pages its routines read; tables' entries keep their old addresses, which `Dispatch` looks up.
+
+- **PS**: SuspensionHuman made `82220A60` (size 1200 hex), simulate `822224F8`; engine made `82228CE0` (290 hex), simulate `8222C288`, nitrous `8222B6F8`; wheels at +7E0, D0 each; IChassis at +50, ITransmission +50, IEngine +58,
+  IInductable +64. Its curves are mixed by `825EA718`. An interface of a car: `821F16A0`; attributes: `8234E998` (a field), `82354038` (a record), `82351F90` (by reference). Time `82BC3DA4`.
+- **Undercover**: interfaces' keys for `824F1668`: rigid body `821E2EB8`, collision body `821E31E0`, input `821E3AC8`, IVehicle `821E7AD8`, human AI `82208830`, tyre damage `8221C588`. Engine's nitrous step `826FB1E0` (fills up again by
+  itself; meter at +10C). Height of the ground: `8290F008` (collider 0: the whole world), then `8290E278`.
+- **Upgrades**: `82697418` mixes a car's record from the stock (`<car>_track`) and the best (`_highend`) one: r3 result, r4 stock, r7 a tree of weights by field (key +14, weight +1C). `upgrades.inc`: which weight each PS value goes by.
+  The body reads turning resistance and mass from the car's own record as the vehicle is made (`82684B60`): written there.
+- **Aids** (PS): chassis' interface slots 47/48 anti-lock brakes, 50/51 stability; engine's 25/26 traction. King, the only style without a racing line's help: 2, 1, 2.
+- **Steering** (PS): `822268C0` picks what steers by the kind of race (object at chassis +1108: its +4 the wheels' degrees): grip `822339C8` (the city always), drift `82232018`, drag `82234980`, speed challenge `82235818`; how fast the wheels turn: `82233FE0`,
+  `82232768`, `82234E88`, `82235DB8`. Tables of class `E1800567` (`table_data`), read by `825EDFC0` (r4 name, f1 where), looked up anew each time: count at +2, up to 100 numbers from +8, from and to at +408, +412.
+- **The stick's deadzone** is data (class `controller`, the number at +12 of an entry): steering 0.1 in PS, 0.3 in Undercover (a stick at 0.6 gives 0.556 and 0.429). Fields `37B1B6A8`, `B3A37C41` (GAMEACTION_STEERLEFT, STEERRIGHT) of the layouts `73928352`,
+  `00671CBA`, `2D2FBB07`, `3BC5A090`.
+- **How the camera follows**: `8232F8E0` (PS `82503B88`) is ProStreet's update; if the view's bool `259D7DA3` and the camera's byte +160 are 0 it calls the newer `8232EDF8`, whose direction `8232DF98` trails the car. Direction in PS's way: `8232DC50`
+  (`82503148`), smoothing `8232E3A0`, springs `82330B68`, axes `8232D9B0`.
+- **Shake**: `823302C0`, four layers; the first three (PS `82504538`) times 0.0 (`820DC124`). Applied by `8231BF78`.
+- **Speed blur's strength**: `82751238` (PS `822836B8`): speed +0, strength +4, from and to in mph +108, +112 (40, 140); in PS 10 and 130 m/s in the code. At most 0.5 of the way counts.
+- **Cameras**: `8232E768` works out one table of a view (r3 camera, r4 table's name, f1 result), the same in both games. Camera: record +1DC (key at +16), speed +130 (m/s), body +D0, motion +128 (acceleration +20, in g), column +154.
+  A row goes by 0 or 1 or 2: speed in mph (added, times, added), 3: pull forward, 4: sideways (hundredths of a g). Views: close `C6ECEB8C`, far `18EC50C6`, hood `201893D0`, bumper `1F4B1746`, and a hood for most cars.
+- **Rivals and police**: Undercover gives driver classes 2 to 8 `ChassisSimple` and the same engine as the player's (`826847D0`). ProStreet's picker (PS `8262C040`) gives 3 to 8 its full chassis, so its physics is made for the computer's drivers too; they
+  steer by PS `82226A90` -> `822267B8`, the stick straight to an angle. Class 5 is a police car that drives as traffic.
+- **What PS asks of a computer's driver**: key `82143ED0` (kept at chassis +976; slot 98: far away, simpler physics) and `82144DF0` (engine +308; slot 1: catch-up, 0 to 1). Undercover's: `821E2D88`, slot 98 the same, slot 69 gives a struct
+  with the catch-up at +8. PS `82216438` (what damage does to downforce, slot 1, and drag, slot 2; not burst tyres) is used without a look whether it is there.
+- **Damage**: PS takes a level, 0 to 2, from the worst of 25 body parts (`821A2300`, +1832), then `physicsdamage`'s `damage_level_1` or `_2`: engine +0 (nothing asks for it), drag +4, downforce +8. Undercover has the same three states for 10 zones,
+  3 bits each at +72 of `IDamageable` (key `821EDB80`), set by `826DF0F0`, cleared by `826DFA30`. Its strength (slot 5) only counts for racers in some missions: their `damagespecs` has no hit points.
+- **Tables Undercover has but never reads** (none read in a race and a pursuit): `performancematch`, `aggression`, `mistakes`, `physicsdamage`.
+- **A car's stock and best record in ProStreet**: its `pvehicle` has a list of 9 references to `vehicle`: 0 stock, 2 best (Veyron: 8). Mods rename and delete `vehicle` records, so go by that list.
+- **Which values**: rivals' records are mixed as the player's (`82697418`, at boot); bosses' aren't (`lex_is_f_08_track_boss`, `bmw_m6_stk_08_boss`). Police cars' records hang under a normal car's: `maz_rx8_stk_06_cop_civic`,
+  `for_mus_gt_06_cop_state`, `por_911_tur_06_cop_federal`, `nis_gtr_r35_08_cop_superstate`, `bug_vey_164_08_cop_suv`, `por_911_tur_06_highend_cops`.
+- **Hood cameras**: `LatOffset` (class `82DB3963`, field `DDF7170C`) is how far to the side: 0 in Undercover's, but -0.35 in the common `hood`; about -0.35 m in ProStreet's.
+- **ProStreet's packed archives** (`50BOOST.BIN`, magic `0FF512ED`): from +10 a table of unpacked sizes, one for each 128 KB of the file; each of those is LZX (window 17) in frames of 32 KB with the packed size before each.
 
 ## Finding ProStreet's routines here
 

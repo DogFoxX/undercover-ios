@@ -244,6 +244,25 @@ void ExposedData(const Db& x, const std::map<std::string, std::string>& text, co
         const float least = 1000;
         v[0].raw.assign(reinterpret_cast<const char*>(&least), 4), value = std::make_shared<Value>(v);
       }
+  // Night Brightness. The light on the world, and on cars alone (SHColour). The mod has 0.035 and 0.12, but 0.3 for the cars in the two
+  // districts where a career begins. Here it is the same everywhere: "dark" is what the mod's makers had for that once, "bright" is ours,
+  // about twice the picture's brightness.
+  if (const auto night = o.choice.find("nightbrightness"); night != o.choice.end()) {
+    const bool dark = night->second == "dark", more = night->second == "bright";
+    const float world = dark ? 0.02f : more ? 0.1f : 0.035f, cars = dark ? 0.1f : more ? 0.45f : 0.3f;
+    const uint32_t scene = NameHash("SHColour");
+    const std::set<uint32_t> lights = {NameHash("AmbientColour"), NameHash("SpecularColour"), NameHash("SunColour")};
+    for (const char* name : {"night", "night_", "night_audition"}) {
+      const auto it = s.db.recs.find(MakeKey(zone, NameHash(name)));
+      if (it == s.db.recs.end()) continue;
+      for (auto& [field, value] : it->second.val) {
+        if ((field != scene && !lights.count(field)) || !value || value->size() != 1 || (*value)[0].raw.size() != 16) continue;
+        Value v = *value;
+        for (int i = 0; i < 3; i++) v[0].raw.replace(4 * i, 4, reinterpret_cast<const char*>(field == scene ? &cars : &world), 4);
+        value = std::make_shared<Value>(v);
+      }
+    }
+  }
   MakeRules r;
   r.handling = "car_tuning ecar rigidbodyspecs damagespecs driver_assist aicurves simsurface aiperformance", r.camera = "camera cameracorner camerainfo";
   r.lighting = "zone_visual_style sunandsky shader_parameters visuallook shader_parameters_car_materials render_param_car_lighting light_flares_cg render_materials", r.police = "pursuitlevels heat cost_to_state";

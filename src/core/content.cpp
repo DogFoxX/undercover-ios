@@ -157,7 +157,8 @@ SaveSummary ReadSaveSummary(const std::string& dir) {
   for (auto it = fs::recursive_directory_iterator(dir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (ec) break;
     if (!it->is_regular_file(ec)) continue;
-    if (IsProfileInfo(it->path().filename().string())) continue;
+    const std::string name = it->path().filename().string();
+    if (IsProfileInfo(name) || name == kProfileSettings) continue;  // (not saves)
     s.fileCount++;
     struct stat st {};
     if (stat(it->path().string().c_str(), &st) == 0) s.lastModified = std::max<int64_t>(s.lastModified, st.st_mtime);

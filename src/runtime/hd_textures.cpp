@@ -177,6 +177,30 @@ bool FreeOld() {
   return any;
 }
 
+// The light under Undercover Exposed's street lamps: cones and pools on the road, of two small pictures that are at most 6 of 255
+// opaque. Their alpha (DXT5: two ends a block) times this.
+constexpr uint32_t kLampBlue = 0x9FDC9792, kLampOrange = 0xA88497A6;  // STREETLIGHTBLOOMBLUE_D, _ORANGE_D
+float g_lampStrength = 1;
+bool LampLight(const Pack& p, const Entry& e) { return &p == &g_city && (e.name == kLampBlue || e.name == kLampOrange) && e.format == kDxt5; }
+
+// Puts the entry's picture (as in the pack: level after level) into its place; returns where its smaller levels are.
+uint32_t Fill(const Pack& p, const Entry& e, std::vector<uint8_t>& data, uint32_t addr) {
+  const uint32_t block = e.format == kDxt3 || e.format == kDxt5 || e.format == kDxn ? 16 : 8;
+  if (g_lampStrength != 1 && LampLight(p, e))
+    for (size_t i = 0; i + 16 <= data.size(); i += 16)
+      for (int end = 0; end < 2; end++) data[i + end] = uint8_t(std::min(data[i + end] * g_lampStrength + 0.5f, 255.f));
+  uint32_t at = addr, mips = 0;
+  const uint8_t* src = data.data();
+  for (uint32_t i = 0; i < e.levels; i++) {
+    const uint32_t w = std::max(e.width >> i, 1), h = std::max(e.height >> i, 1);
+    const uint32_t row = Blocks(w) * block, step = RowBytes(w, block, !i);
+    if (i == 1) mips = at;
+    for (uint32_t y = 0; y < Blocks(h); y++, src += row) memcpy(rt::Host(at + y * step), src, row);
+    at += LevelBytes(w, h, block, !i);
+  }
+  return mips;
+}
+
 // The entry's picture in guest memory, or null.
 Picture* Load(Pack& p, const Entry& e) {
   if (auto it = g_pictures.find(&e); it != g_pictures.end()) return &it->second;
@@ -195,15 +219,7 @@ Picture* Load(Pack& p, const Entry& e) {
     return nullptr;
   }
   rt::WatchHostWrite(addr, bytes);
-  uint32_t at = addr, mips = 0;
-  const uint8_t* src = data.data();
-  for (uint32_t i = 0; i < e.levels; i++) {
-    const uint32_t w = std::max(e.width >> i, 1), h = std::max(e.height >> i, 1);
-    const uint32_t row = Blocks(w) * block, step = RowBytes(w, block, !i);
-    if (i == 1) mips = at;
-    for (uint32_t y = 0; y < Blocks(h); y++, src += row) memcpy(rt::Host(at + y * step), src, row);
-    at += LevelBytes(w, h, block, !i);
-  }
+  const uint32_t mips = Fill(p, e, data, addr);
   g_bytes += bytes;
   if (p.first) g_firstBytes += bytes;
   static const bool trace = getenv("PS_HD_TRACE") != nullptr;
@@ -414,6 +430,18 @@ uint32_t ShowPictures() {
   // The pictures of what was put away: the GPU may still read them for a moment.
   g_sweep = Clock::now() + std::chrono::milliseconds(500);
   return changed;
+}
+
+void SetLampStrength(float strength) {
+  std::lock_guard<std::mutex> l(g_mu);
+  if (strength == g_lampStrength) return;
+  g_lampStrength = strength;
+  for (auto& [entry, pic] : g_pictures) {
+    std::vector<uint8_t> data;
+    if (pic.old || !LampLight(*pic.pack, *entry) || !ReadFile(*pic.pack, *entry, data)) continue;
+    rt::WatchHostWrite(pic.addr, pic.bytes);
+    Fill(*pic.pack, *entry, data, pic.addr);
+  }
 }
 
 std::string PicturesShown() {

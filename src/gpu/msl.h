@@ -11,6 +11,7 @@
 //   buffer(3)  immediate indices (vertex stage, DRAW_INDX_2)
 //   buffer(4)  pixel float constants c256-511 (float4[256])
 //   buffer(5)  XeMisc: fetch, bool and loop constants
+//   buffer(6)  XeView: the lights' views (GenerateVertexMsl with `views`)
 //   (each block uploaded only when the game changes it)
 //   texture(i) / sampler(i): the i-th entry of MslShader::textures
 #pragma once
@@ -85,6 +86,9 @@ struct MslShader {
 
 // interpolatorMask: VS exports the PS may read (bit i = o_i).
 MslShader GenerateVertexMsl(const Shader& vs);
+// The same draw as lights see it (night_lights.h): an instance for each of them, into the layer of its map. For a pixel shader that
+// only tests alpha, or none (`plain`: the exports are left out).
+MslShader GenerateViewsMsl(const Shader& vs, bool plain);
 
 struct MslPixelOptions {
   uint32_t interpolatorMask = 0;  // VS exports available to the PS

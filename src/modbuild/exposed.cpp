@@ -508,7 +508,7 @@ bool ExposedGame(const std::string& folder, const std::string& iso, const std::s
 ExposedOptions ExposedDefaults() {
   ExposedOptions o;
   o.on = {"CARS", "PRESETS", "FIZICS", "RETUNES", "WMPATCH", "VISUALS", "SHADING", "SMOKE", "NOS", "CAMERAS", "DARKSMK", "UNLOCKS", "AI", "COPS", "HEAT", "STARTERS", "MUSIC", "TUNING", "TRAFFIC", "HINTSNTIPS", "cameradodge", "camerahb"};
-  o.choice = {{"difficulty", "medium"}, {"visualmode", "day"}, {"tuning", "default"}, {"minimaproutecolor", "orange"}, {"nosStyle", "vanilla"}, {"nosColor", "vanilla"}};
+  o.choice = {{"difficulty", "medium"}, {"visualmode", "day"}, {"tuning", "default"}, {"minimaproutecolor", "orange"}, {"nosStyle", "vanilla"}, {"nosColor", "vanilla"}, {"nightbrightness", "normal"}};
   return o;
 }
 

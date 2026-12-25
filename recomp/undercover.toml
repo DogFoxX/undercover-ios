@@ -95,7 +95,7 @@ address = 0x823C8904
 registers = ["f1", "r29"]
 
 # Car Lights (src/runtime/car_lights.cpp): a piece of a car that glows, and whether its lamps are on: r-flags of the draw,
-# the piece; then the piece's own flags, just read. Five of the renderer's effects do it, all alike.
+# the piece; then the piece's own flags, just read, and how much it glows (+12). Five of the renderer's effects do it, all alike.
 [[midasm_hook]]
 name = "UcLampFlags"
 address = 0x82786464
@@ -104,7 +104,7 @@ registers = ["r28", "r29"]
 [[midasm_hook]]
 name = "UcLampPiece"
 address = 0x82786494
-registers = ["r10", "r28"]
+registers = ["r10", "r28", "r11"]
 
 [[midasm_hook]]
 name = "UcLampFlags"
@@ -114,7 +114,7 @@ registers = ["r29", "r30"]
 [[midasm_hook]]
 name = "UcLampPiece"
 address = 0x827865B8
-registers = ["r10", "r29"]
+registers = ["r10", "r29", "r11"]
 
 [[midasm_hook]]
 name = "UcLampFlags"
@@ -124,7 +124,7 @@ registers = ["r26", "r28"]
 [[midasm_hook]]
 name = "UcLampPiece"
 address = 0x827869A0
-registers = ["r11", "r26"]
+registers = ["r11", "r26", "r10"]
 
 [[midasm_hook]]
 name = "UcLampFlags"
@@ -134,7 +134,7 @@ registers = ["r26", "r28"]
 [[midasm_hook]]
 name = "UcLampPiece"
 address = 0x82786B98
-registers = ["r11", "r26"]
+registers = ["r11", "r26", "r10"]
 
 [[midasm_hook]]
 name = "UcLampFlags"
@@ -144,7 +144,7 @@ registers = ["r29", "r30"]
 [[midasm_hook]]
 name = "UcLampPiece"
 address = 0x82786D70
-registers = ["r10", "r29"]
+registers = ["r10", "r29", "r11"]
 
 # Undercover Exposed's ride heights by body kit (src/runtime/kit_height.cpp): how much lower a car sits, just worked out; the car.
 [[midasm_hook]]

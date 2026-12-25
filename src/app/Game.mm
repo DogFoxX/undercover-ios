@@ -43,9 +43,11 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/files.h"
 #include "../runtime/free_music.h"
 #include "../runtime/car_lights.h"
+#include "../runtime/night_lights.h"
 #include "../runtime/hd_textures.h"
 #include "../runtime/mods.h"
 #include "../runtime/mw_physics.h"
+#include "../runtime/prostreet.h"
 #include "../runtime/game_speed.h"
 #include "../runtime/gpu.h"
 #include "../runtime/gyro.h"
@@ -56,6 +58,7 @@ extern uint8_t* g_base;  // guest address space (runtime/memory.cpp)
 #include "../runtime/driving.h"
 #include "../runtime/remap.h"
 #include "../runtime/shadow.h"
+#include "../runtime/startup.h"
 #include "../runtime/threads.h"
 #include "../runtime/title_update.h"
 #include "../runtime/touch_drive.h"
@@ -93,7 +96,9 @@ struct ModSetup {
   rt::TexturePacks packs;
   std::vector<std::string> files, without;  // (only as the game starts, as the next three)
   std::string barriers;  // the World Map Patch's, "" without it
-  bool lights = false, cycle = false;  // Undercover Exposed's
+  bool lights = false, cycle = false, night = false;  // Undercover Exposed's
+  float lampLight = 1;
+  rt::NightLights real;
   std::string colourTables;
   bool betaHud = false;
   std::string data;
@@ -172,6 +177,12 @@ static ModSetup ReadMods(PSSettings* st, const ModSetup* booted) {
     m.colourTables = mine("uce.lut");
     rt::AddExposedPacks(packs, hd && on(@"exposedTextures"), m.visuals, picked(@"exposedHud"), PSStd([st modOption:@"exposedPlate"]), m.barriers, mine);
     m.lights = on(@"exposedLights"), m.cycle = m.visuals && [[st modOption:@"exposedTime"] isEqualToString:@"cycle"];
+    m.night = m.visuals && [[st modOption:@"exposedTime"] isEqualToString:@"night"];
+    NSString* lamps = [st modOption:@"exposedLamps"];
+    m.lampLight = [lamps isEqualToString:@"bright"] ? 4 : [lamps isEqualToString:@"brighter"] ? 2 : 1;
+    // (the lamps are the World Map Patch's: that one is read as the game starts, and asked for as it is now)
+    m.real.beams = m.lights && on(@"exposedBeams"), m.real.beamShadows = on(@"exposedBeamShadows");
+    m.real.lamps = !m.barriers.empty() && on(@"exposedRealLamps"), m.real.lampShadows = on(@"exposedLampShadows");
   }
   NSString* buttons = [st modOption:@"hdUiButtons"];
   packs.buttons = file(hd && st.hdUi, [buttons isEqualToString:@"playstation"] ? @"buttons_ps.pak" : @"buttons_xbox.pak");
@@ -255,7 +266,7 @@ static NSString* g_frameRateShown = @"30";
 // Gyro steering's Max. Rotation and Deadzone (degrees), read at each reading; and its last steering,
 // for the roll overlay.
 static std::atomic<float> g_gyroMax{45}, g_gyroDeadzone{0.2f}, g_gyroShown{0};
-static const CGFloat kGearDimmed = 0.4;      // the gear, once the quit hint has gone
+static const CGFloat kGearDimmed = 0.4;      // the gear, 5 s after it came up
 
 static NSString* ThermalName() {
   switch (NSProcessInfo.processInfo.thermalState) {
@@ -1042,6 +1053,26 @@ static void ApplyRumble() {
   }
 }
 
+// Whose values its cars drive with: only from the next Play.
+static std::string ProStreetProfile(PSSettings* st) {
+  NSString* p = [st modOption:@"proStreetProfile"];
+  if ([p isEqualToString:@"noob"]) return [st modOptionOn:@"noobFastShift"] ? "noob-fast" : "noob";
+  return [p isEqualToString:@"sharp"] ? "sharp" : "";
+}
+static BOOL g_noobsHandling;  // (since this Play)
+
+// What of the ProStreet handling changes at once.
+static void ApplyProStreetOptions(PSSettings* st) {
+  const BOOL on = st.usesProStreet;
+  rt::SetProStreetCameras(on && [st modOptionOn:@"proStreetViews"], on && [st modOptionOn:@"proStreetShift"], [st modOptionOn:@"proStreetHood"]);
+  rt::SetProStreetSteeringFix(on && [st modOptionOn:@"proStreetSteering"]);
+  rt::SetProStreetAids([st modOptionOn:@"proStreetAbs"], [st modOptionOn:@"proStreetStability"], [st modOptionOn:@"proStreetTraction"]);
+  const BOOL noob = on && g_noobsHandling;
+  NSString* ai = [st modOption:@"noobAi"];
+  rt::SetProStreetNoob(!noob ? 0 : [ai isEqualToString:@"extreme"] ? 2 : [ai isEqualToString:@"hard"] ? 1 : 0,
+                       noob && [[st modOption:@"noobGrip"] isEqualToString:@"game"], noob && [[st modOption:@"noobDamage"] isEqualToString:@"hardcore"]);
+}
+
 // Rumble and its strength, for what the motors do now too. Main queue.
 static void ApplyRumbleSettings() {
   PSSettings* st = PSSettings.shared;
@@ -1120,7 +1151,7 @@ static void LogController(const char* what, GCController* c) {
 // can change while playing. A choice is saved and takes effect from the next
 // frame (`apply` gets which one).
 
-// A message over the game (hold-to-quit, the quit hint, the heat warning, the
+// A message over the game (hold-to-quit, the heat warning, the
 // load screen): the overlay background at `opacity`, rounded, with `content`
 // inside the margins.
 // The in-game menu's Reflections and Shadows: as the launcher's Display tab has them.
@@ -1144,6 +1175,31 @@ static BOOL PadConnected() {
   for (GCController* c in GCController.controllers)
     if (c.extendedGamepad) return YES;
   return NO;
+}
+
+static const CFTimeInterval kStartFade = 0.5, kStartMessage = 3;  // the start message: each fade, and between them
+
+// "Hold [View] + [Menu] to quit the game", with the connected controller's icons (Xbox's without one).
+static NSAttributedString* HoldToQuitText() {
+  UIFont* font = [UIFont systemFontOfSize:17];
+  NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
+  NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
+  auto icon = ^(NSString* control, NSString* fallback) {
+    UIImage* img = PSPadGlyph(control, font.pointSize * 1.15);
+    if (!img) {
+      [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
+      return;
+    }
+    NSTextAttachment* a = [NSTextAttachment new];
+    a.image = img;
+    a.bounds = CGRectMake(0, (font.capHeight - img.size.height) / 2, img.size.width, img.size.height);  // centred on the capitals
+    [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
+  };
+  icon(@"view", PSPadPlayStationTitle(@"view") ?: @"View");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
+  icon(@"menu", PSPadPlayStationTitle(@"menu") ?: @"Menu");
+  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit the game" attributes:attrs]];
+  return text;
 }
 
 static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
@@ -1184,7 +1240,7 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
 // The gear's place and size, at the screen's left edge: the top of the touch driving controls' column, whether or not
 // those show.
 - (void)placeGear:(CGPoint)center size:(CGFloat)size;
-@property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (after the quit hint)
+@property(nonatomic) BOOL dimmed;  // the gear at kGearDimmed while the menu is closed (5 s after it came up)
 @end
 
 static const CGFloat kGearSize = 40;  // (44, the usual touch target, less 10%)
@@ -1237,6 +1293,12 @@ static UIStackView* MenuSlider(NSString* name, NSString* format, double min, dou
   control.layoutMarginsRelativeArrangement = YES;
   control.layoutMargins = UIEdgeInsetsMake(4, 14, 4, 14);
   return control;
+}
+
+// Of Noob's Handling, what changes while the game runs: title, setting, names (as in the launcher).
+static NSArray<NSArray*>* NoobChoices() {
+  return @[ @[ @"AI Difficulty", @"noobAi", @[ @"Normal", @"Hard", @"Extreme" ] ], @[ @"Surface Grip", @"noobGrip", @[ @"1.1", @"1.0 (Game)" ] ],
+            @[ @"Damage", @"noobDamage", @[ @"Normal", @"Hardcore" ] ] ];
 }
 
 @implementation PSGameMenu {
@@ -1689,8 +1751,44 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     if (PSMod mod; PSOverhaulOn(&mod))
       [self row:PSModName(mod) detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
           action:^{ [weak go:@"mod"]; }];
+    if (st.usesProStreet)
+      [self row:@"ProStreet Handling" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+          action:^{ [weak go:@"proStreet"]; }];
     [self row:@"Music in Free Roam" detail:st.freeRoamMusic ? @"On" : @"Off" checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES
          bold:NO action:^{ [weak go:@"music"]; }];
+  } else if ([_page isEqualToString:@"proStreet"]) {
+    back(@"ProStreet Handling", @"game");
+    for (NSArray<NSString*>* o in @[ @[ @"Camera Views", @"proStreetViews" ], @[ @"Centered Hood Cam", @"proStreetHood" ], @[ @"Shift Camera", @"proStreetShift" ],
+                                        @[ @"Steering Input Fix", @"proStreetSteering" ], @[ @"ABS", @"proStreetAbs" ],
+                                        @[ @"Stability Control", @"proStreetStability" ], @[ @"Traction Control", @"proStreetTraction" ] ])
+      [self row:o[0] detail:nil checked:[st modOptionOn:o[1]] checkSlot:YES chevron:nil
+          enabled:![o[1] isEqualToString:@"proStreetHood"] || [st modOptionOn:@"proStreetViews"] bold:NO action:^{
+        [st setModOption:o[1] to:[st modOptionOn:o[1]] ? @"off" : @"on"];
+        [st save];
+        apply(@"proStreet");
+        [weak build];
+      }];
+    if (g_noobsHandling) {  // (its other options are the launcher's: they need a new start)
+      [self divider];
+      for (NSArray* c in NoobChoices())
+        [self row:c[0] detail:c[2][[PSSettings.modOptionValues[c[1]] indexOfObject:[st modOption:c[1]]]] checked:NO checkSlot:YES chevron:@"chevron.right"
+            enabled:YES bold:NO action:^{ [weak go:[@"noob:" stringByAppendingString:c[1]]]; }];
+    }
+  } else if ([_page hasPrefix:@"noob:"]) {
+    for (NSArray* c in NoobChoices()) {
+      if (![c[1] isEqualToString:[_page substringFromIndex:5]]) continue;
+      back(c[0], @"proStreet");
+      NSArray<NSString*>* values = PSSettings.modOptionValues[c[1]];
+      for (NSUInteger i = 0; i < values.count; i++)
+        [self row:c[2][i] detail:nil checked:[[st modOption:c[1]] isEqualToString:values[i]] checkSlot:YES chevron:nil enabled:YES bold:NO
+            action:^{
+              [st setModOption:c[1] to:values[i]];
+              [st save];
+              apply(@"proStreet");
+              [weak build];
+            }];
+      if ([c[1] isEqualToString:@"noobAi"]) [self note:@"From the next race on"];
+    }
   } else if ([_page isEqualToString:@"music"]) {
     back(@"Music in Free Roam", @"game");
     [self row:@"Enable" detail:nil checked:st.freeRoamMusic checkSlot:YES chevron:nil enabled:YES bold:NO action:^{
@@ -2188,9 +2286,15 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   CFTimeInterval _holdStart;  // Select + Start held since (0 = not held)
   UIView* _quitNotice;
   UIProgressView* _quitProgress;
-  UIView* _quitHint;  // "Hold [select] + [start] to quit", for 5 s from the first frame
+  UIView *_startMessage, *_startContent;  // the start message: black over everything, and what is on it
+  rt::Startup _startUntil;             // how far the game's start is to be for it to go (Loading: any)
+  CFTimeInterval _startShown, _startReady;  // seconds it has been there, and since the game got that far
+  uint64_t _startReadyFrames;
+  BOOL _startLeaving;                  // it fades out
+  dispatch_semaphore_t _startGone;     // the game's boot waits for it to go
+  CFTimeInterval _lastTick;
   UIView* _quitAsk;   // "Are you sure you want to quit?", from the in-game menu's Quit Game
-  UIStackView* _toasts;  // the messages under the gear, top to bottom (quit hint or hold-to-quit)
+  UIStackView* _toasts;  // the messages under the gear, top to bottom (hold-to-quit)
   UIView* _heatWarning;  // "Temperature Warning" at the bottom, while the device is throttling
   NSString* _frameRateNote;   // the frame rate in use and its caps, as last logged (applyFrameRate)
   NSInteger _heatCap;        // the frame rate the heat holds the game to (0: none lower than the limit)
@@ -2333,64 +2437,126 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _loadBox = nil;
 }
 
-// "Quit game" hint (DESIGN.md): "Hold [View] + [Menu] to quit" at the top
-// middle for 5 seconds once the game shows its first frame (after the pipeline
-// load screen). The controller icons are sized to the text.
-- (void)showQuitHint {
-  if (_quitHint || _quitNotice) return;
-  if (!PadConnected()) {  // (only with a controller: the gear still dims when it would have gone)
-    __weak PSGame* weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      PSGame* me = weakSelf;
-      if (me && !me->_quitHint) me->_menu.dimmed = YES;
-    });
-    return;
+// Start message (DESIGN.md): "best experienced with a controller" and how to quit, white on black over all of
+// the screen. `until`: it also covers the game until its start is that far (Loading: it doesn't wait for the game).
+- (void)showStartMessage:(rt::Startup)until {
+  [self removeStartMessage];
+  UIView* cover = [[UIView alloc] initWithFrame:self.view.bounds];  // (it takes the touches too)
+  cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  cover.backgroundColor = UIColor.blackColor;
+  UIImageView* controller = [[UIImageView alloc] initWithImage:PSSvgImageOfHeight(@"controller", 98)];
+  controller.tintColor = UIColor.whiteColor;
+  UILabel* best = [UILabel new];
+  best.text = @"This game is best experienced with a controller";
+  best.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+  best.textColor = UIColor.whiteColor;
+  best.textAlignment = NSTextAlignmentCenter;
+  best.adjustsFontSizeToFitWidth = YES;
+  UILabel* hold = [UILabel new];
+  hold.textAlignment = NSTextAlignmentCenter;
+  __weak UILabel* weakHold = hold;
+  PSPadKeepIcon(hold, ^{ weakHold.attributedText = HoldToQuitText(); });
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ controller, best, hold ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.alignment = UIStackViewAlignmentCenter;
+  [content setCustomSpacing:24 afterView:controller];
+  [content setCustomSpacing:12 afterView:best];
+  if (PSSettings.shared.skipStartupVideos) {  // "Loading" and the system's spinner
+    UILabel* loading = [UILabel new];
+    loading.text = @"Loading";
+    loading.font = [UIFont systemFontOfSize:17];
+    loading.textColor = UIColor.whiteColor;
+    UIActivityIndicatorView* spinner =
+        [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.color = UIColor.whiteColor;
+    [spinner startAnimating];
+    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[ loading, spinner ]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 8;
+    [content addArrangedSubview:row];
+    [content setCustomSpacing:24 afterView:hold];
   }
-  UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];  // (the quit notice's)
-  NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : UIColor.whiteColor};
-  NSMutableAttributedString* text = [[NSMutableAttributedString alloc] initWithString:@"Hold " attributes:attrs];
-  auto icon = ^(NSString* control, NSString* fallback) {
-    UIImage* img = PSPadGlyph(control, font.pointSize * 1.15);
-    if (!img) {
-      [text appendAttributedString:[[NSAttributedString alloc] initWithString:fallback attributes:attrs]];
-      return;
+  content.translatesAutoresizingMaskIntoConstraints = NO;
+  [cover addSubview:content];
+  [NSLayoutConstraint activateConstraints:@[
+    [content.centerXAnchor constraintEqualToAnchor:cover.centerXAnchor],
+    [content.centerYAnchor constraintEqualToAnchor:cover.centerYAnchor],
+    [content.widthAnchor constraintLessThanOrEqualToAnchor:cover.widthAnchor constant:-80],
+  ]];
+  [self.view insertSubview:cover belowSubview:_toasts];  // (hold-to-quit shows over it)
+  _startMessage = cover;
+  _startContent = content;
+  _startUntil = until;
+  _startShown = _startReady = 0;
+  _menu.available = NO;
+  if (until != rt::Startup::Loading) {  // what is pressed or heard behind it isn't the player's
+    [_touch releaseAll];
+    GivePads(PadsTo::App);
+    PSAudioMute(true);
+  }
+  PS_LOG("app", "start message%s", until == rt::Startup::Loading ? "" : ", over the game as it starts");
+  content.alpha = 0;
+  [UIView animateWithDuration:kStartFade animations:^{ content.alpha = 1; }];
+}
+
+// Each refresh: whether the start message has been there long enough. (Counted here, so not while the app is
+// in the background.)
+- (void)startMessageTick:(CFTimeInterval)elapsed frames:(uint64_t)frames {
+  if (!_startMessage || _startLeaving) return;
+  elapsed = std::clamp(elapsed, 0.0, 0.1);
+  _startShown += elapsed;
+  if (_startUntil != rt::Startup::Loading) {
+    if (rt::StartupReached() < _startUntil) {
+      if (_startShown < 60) return;
+      PS_LOG("app", "error: the start message waited too long for the game");
+    } else {  // what it waited for is there; a moment more, for it to be drawn
+      if (_startReady == 0) _startReadyFrames = frames;
+      _startReady += elapsed;
+      if (_startReady < 0.4 || frames < _startReadyFrames + 3) return;
     }
-    NSTextAttachment* a = [NSTextAttachment new];
-    a.image = img;
-    a.bounds = CGRectMake(0, (font.capHeight - img.size.height) / 2, img.size.width, img.size.height);  // centred on the capitals
-    [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:a]];
-  };
-  icon(@"view", PSPadPlayStationTitle(@"view") ?: @"Select");
-  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" + " attributes:attrs]];
-  icon(@"menu", PSPadPlayStationTitle(@"menu") ?: @"Start");
-  [text appendAttributedString:[[NSAttributedString alloc] initWithString:@" to quit" attributes:attrs]];
-  UILabel* label = [UILabel new];
-  label.attributedText = text;
-  label.textAlignment = NSTextAlignmentCenter;
-  UIView* box = PSMessageBox(label, UIEdgeInsetsMake(8, 16, 8, 16), 1);
-  box.userInteractionEnabled = NO;
-  [_toasts insertArrangedSubview:box atIndex:0];
-  _quitHint = box;
-  box.alpha = 0;
-  [UIView animateWithDuration:0.2 animations:^{ box.alpha = 1; }];
+  }
+  if (_startShown < kStartFade + kStartMessage) return;
+  _startLeaving = YES;
+  UIView *cover = _startMessage, *content = _startContent;
+  const BOOL over = _startUntil != rt::Startup::Loading;
+  __weak PSGame* weakSelf = self;
+  [UIView animateWithDuration:kStartFade
+      animations:^{ content.alpha = 0; }
+      completion:^(BOOL) {
+        PSGame* me = weakSelf;
+        if (!me || me->_startMessage != cover) return;
+        if (!over) return [me removeStartMessage];
+        PSAudioMute(false);
+        [UIView animateWithDuration:0.3
+            animations:^{ cover.alpha = 0; }
+            completion:^(BOOL) {
+              PSGame* self2 = weakSelf;
+              if (self2 && self2->_startMessage == cover) [self2 removeStartMessage];
+            }];
+      }];
+}
+
+// Gone at once; the game is the player's again, or starts now if it waited for this.
+- (void)removeStartMessage {
+  if (_startMessage && _startUntil != rt::Startup::Loading) {
+    PSAudioMute(false);
+    GivePads(PadsTo::GameOnceLetGo);
+  }
+  [_startMessage removeFromSuperview];
+  _startMessage = _startContent = nil;
+  _startLeaving = NO;
+  if (_startGone) dispatch_semaphore_signal(_startGone);
+  _startGone = nil;
+}
+
+// The gear shows once the game does, and stays out of the way (dimmed) after 5 seconds.
+- (void)showGear {
+  _menu.available = YES;
   __weak PSGame* weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
     PSGame* me = weakSelf;
-    if (me && me->_quitHint == box) [me hideQuitHint];
+    if (me) me->_menu.dimmed = YES;
   });
-}
-
-- (void)hideQuitHintNow {
-  if (_quitHint) [self hideQuitHint];
-}
-
-- (void)hideQuitHint {
-  UIView* box = _quitHint;
-  _quitHint = nil;
-  _menu.dimmed = YES;  // (from now on the gear stays out of the way)
-  [UIView animateWithDuration:0.3
-      animations:^{ box.alpha = 0; }
-      completion:^(BOOL) { [box removeFromSuperview]; }];
 }
 
 // Quit Game in the in-game menu (DESIGN.md): asks first, in the middle of the screen. The menu is
@@ -2454,7 +2620,6 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
 // with a progress bar for the 3-second hold.
 - (void)showQuitNotice {
   if (_quitNotice) return;
-  if (_quitHint) [self hideQuitHint];  // (the notice takes its place)
   UILabel* text = [UILabel new];
   text.text = @"Keep holding to quit game";
   text.textColor = UIColor.whiteColor;
@@ -2628,13 +2793,11 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     WatchController(c);
     RefreshPads();
   }]];
-  __weak PSGame* weakQuitSelf = self;
   [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification
                                                                          object:nil queue:nil
                                                                      usingBlock:^(NSNotification* n) {
     GCController* c = n.object;
     PS_LOG("input", "controller disconnected: %s", c.vendorName.UTF8String ?: "unnamed");
-    if (!PadConnected()) [weakQuitSelf hideQuitHintNow];  // (it is only for a controller)
     for (PSRumbleMotor* m in [g_rumbleMotors objectForKey:c]) [m stop];
     [g_rumbleMotors removeObjectForKey:c];
     RefreshPads();
@@ -2669,6 +2832,13 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
                                                                        usingBlock:^(NSNotification* n) {
       [weakSelf pauseGame];
     }]];
+  // Debug: a screenshot marks a moment in the log (what flickers is told in lines of its own).
+  [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationUserDidTakeScreenshotNotification
+                                                                        object:nil
+                                                                         queue:nil
+                                                                    usingBlock:^(NSNotification*) {
+                                                                      PS_DEBUG("app", "screenshot taken: %s", rt::WhereNow().c_str());
+                                                                    }]];
   for (NSNotificationName name in @[ UIApplicationDidBecomeActiveNotification, UISceneDidActivateNotification ])
     [_observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name
                                                                            object:nil
@@ -2744,6 +2914,14 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
 
     std::string err;
     PSSettings* st = PSSettings.shared;
+    // The start message. With the startup videos skipped the game starts behind it, and it goes once the Start
+    // screen is there; else it comes first, and the game waits for it (below).
+    __block dispatch_semaphore_t gone = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      if (self->_quitting) return;
+      [self showStartMessage:st.skipStartupVideos ? rt::Startup::StartScreen : rt::Startup::Loading];
+      if (!st.skipStartupVideos) gone = self->_startGone = dispatch_semaphore_create(0);
+    });
     rt::GpuSetEfficientUpTo(uint32_t(st.performance.ecoresUpTo));
     rt::SetShadows(st.shadowQuality > 0);
     rt::SetAppliedTitleUpdateDir(PSStd(PSAppliedTuDir()));
@@ -2758,9 +2936,13 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
       rt::SetMods(m.choice, m.data);
       rt::SetColourTables(m.colourTables, m.visuals);
       rt::SetMwPhysics(st.mwPhysics, [st modOptionOn:@"mwRivals"], [st modOptionOn:@"mwPolice"], [st modOptionOn:@"mwRevLimiter"]);
+      rt::SetProStreet(st.usesProStreet, PSStd([PSSettings modFile:@"prostreet.dat"] ?: @""), ProStreetProfile(st));
+      g_noobsHandling = [[st modOption:@"proStreetProfile"] isEqualToString:@"noob"];
+      ApplyProStreetOptions(st);
       rt::SetHdTextures(m.packs, m.choice.overhaul != rt::Overhaul::Off);
-      rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle), rt::CarLightsReset();
-      rt::SetKitHeights(m.choice.overhaul == rt::Overhaul::Exposed);
+      rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle), rt::SetAlwaysNight(m.night), rt::SetLampLight(m.lampLight), rt::CarLightsReset();
+      rt::NightLightsReset(), rt::SetNightLights(m.real);
+      rt::SetKitHeights(m.choice.overhaul == rt::Overhaul::Exposed), rt::SetCentredCamera(m.choice.overhaul == rt::Overhaul::Exposed);
     }
     PSApplyDriveBinds();  // Remapped driving controls (Controls tab, "Remap Controls")
     {  // Cheats
@@ -2781,6 +2963,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
       if (!active.folder.empty()) who.gamertag = active.name, who.xuid = active.xuid, who.saveDir = active.dir;
       rt::SetProfile(who);
     }
+    if (gone) dispatch_semaphore_wait(gone, DISPATCH_TIME_FOREVER);  // (also signalled when quitting)
+    if (self->_quitting) return;
     bool ok = rt::Boot(PSStd(iso), PSStd(PSRoot()), &err);
     if (!ok) PS_LOG("game", "boot failed: %s", err.c_str());
     if (ok) {
@@ -2794,6 +2978,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     dispatch_async(dispatch_get_main_queue(), ^{
       if (self->_quitting) return;
       if (!ok) {
+        [self removeStartMessage];
         self->_status.text = [NSString stringWithFormat:@"The game could not start: %@", PSNS(err)];
         self->_status.hidden = NO;
       }
@@ -3023,6 +3208,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     rt::ChangeCheats(cheats);
   } else if ([what isEqualToString:@"music"]) {
     rt::SetFreeRoamMusic(st.freeRoamMusic, st.musicCard);
+  } else if ([what isEqualToString:@"proStreet"]) {
+    ApplyProStreetOptions(st);
   } else if ([what isEqualToString:@"mods"]) {
     [self changeMods];
   }
@@ -3041,7 +3228,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     if (me->_quitting) return;
     gpu::SetLiveLook(m.look, m.lookTable);
     rt::ChangeMods(m.choice, m.data, m.packs, m.visuals);
-    rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle);
+    rt::SetCarLights(m.lights), rt::SetDayCycle(m.cycle), rt::SetAlwaysNight(m.night), rt::SetLampLight(m.lampLight);
+    rt::SetNightLights(m.real);
   });
 }
 
@@ -3121,16 +3309,15 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   gpu::MetalPresentStats st = gpu::GetMetalStats();
   if (st.frames != _shownFrames) {
     if (!_firstFrame) _status.hidden = YES;
-    if (!_firstFrame && !_quitting) {
-      _menu.available = YES;
-      [self showQuitHint];
-    }
     _firstFrame = YES;
     // (several since the last call, when the link runs as slowly as the game)
     for (uint64_t n = std::min<uint64_t>(st.frames - _shownFrames, 4); n; n--)
       [_overlay frameRendered:l.targetTimestamp - l.timestamp];
     _shownFrames = st.frames;
   }
+  [self startMessageTick:_lastTick > 0 ? l.timestamp - _lastTick : 0 frames:st.frames];
+  _lastTick = l.timestamp;
+  if (_firstFrame && !_quitting && !_startMessage && !_menu.available) [self showGear];
   if (_running) [self judgeMatch:st at:l.timestamp];
   if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
   if (_running && !_quitting) {
@@ -3332,6 +3519,11 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
            (st.worldLeftOut - p.worldLeftOut) / n, (st.worldDrawn - p.worldDrawn) / n, (st.worldIndices - p.worldIndices) / n,
            st.worldIndices > p.worldIndices ? 100.0 * (st.worldDrawn - p.worldDrawn) / (st.worldIndices - p.worldIndices) : 0.0,
            (st.worldUnjudged - p.worldUnjudged) / n);
+    if (st.nightLit > p.nightLit || st.nightLost > p.nightLost)
+      PS_LOG("perf", "headlights and lamps: lit in %llu of %.0f frames (%llu late, %llu not); a lit frame: %.1f draws for shadows, %.1f maps, %.1f draws without a pipeline yet",
+             (unsigned long long)(st.nightLit - p.nightLit), n, (unsigned long long)(st.nightLate - p.nightLate), (unsigned long long)(st.nightLost - p.nightLost),
+             (st.nightCasters - p.nightCasters) / std::max<double>(1, st.nightLit - p.nightLit), (st.nightMaps - p.nightMaps) / std::max<double>(1, st.nightLit - p.nightLit),
+             (st.nightWaiting - p.nightWaiting) / std::max<double>(1, st.nightLit - p.nightLit));
   }
   uint64_t gameFrames = swaps - _perfSwaps;
   if (gameFrames) {  // where the GPU thread's time went, per game frame
@@ -3390,7 +3582,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _toasts = nil;
   [_heatWarning removeFromSuperview];
   _heatWarning = nil;
-  _quitHint = nil;
+  [self removeStartMessage];
   [_quitAsk removeFromSuperview];
   _quitAsk = nil;
   for (id o in _observers) [NSNotificationCenter.defaultCenter removeObserver:o];

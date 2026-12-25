@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "car_lights.h"
 #include "gyro.h"  // rt::Driving
 #include "../core/log.h"
 
@@ -120,7 +122,7 @@ std::string Describe() {
 bool ScriptedBinds() {
   {
     const char* s = getenv("PS_REMAP");
-    if (!s || !*s) return false;
+    if (!s) s = "";  // (the defaults)
     DriveControl binds[kDriveActionCount];
     for (int i = 0; i < kDriveActionCount; i++) binds[i] = kDriveActions[i].config1;
     for (const char* p = s; p && *p;) {
@@ -141,6 +143,21 @@ bool ScriptedBinds() {
 }
 #endif
 
+// The actions that are the port's own: done once for each press. (Several game threads read the controller.)
+bool OwnAction(int i) { return !strcmp(kDriveActions[i].id, "cycleLights") && LightsButton(); }
+void OwnActions(const PadState& pad, bool driving) {
+  static std::atomic<bool> down[kDriveActionCount] = {};
+  static std::atomic<int64_t> last{0};
+  for (int i = 0; i < kDriveActionCount; i++) {
+    if (!kDriveActions[i].ours) continue;
+    const C bind = C(g_binds[i].load(std::memory_order_relaxed));
+    const bool now = bind != C::kNone && Pressed(pad, bind);
+    if (down[i].exchange(now) || !now || !driving || !OwnAction(i)) continue;
+    const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (ms - last.exchange(ms) > 100) CycleLights();
+  }
+}
+
 }  // namespace
 
 void SetDriveBinds(const DriveControl (&binds)[kDriveActionCount]) {
@@ -158,8 +175,15 @@ PadState DriveRemap(uint32_t user, const PadState& pad) {
   static const bool scripted = ScriptedBinds();
   (void)scripted;
 #endif
-  if (user != 0 || !pad.connected || g_identity.load(std::memory_order_acquire)) return pad;
+  if (user != 0 || !pad.connected) return pad;
   const bool driving = Driving();
+  OwnActions(pad, driving);
+  if (g_identity.load(std::memory_order_acquire)) {
+    PadState as = pad;
+    for (int i = 0; driving && i < kDriveActionCount; i++)
+      if (kDriveActions[i].ours && OwnAction(i)) Clear(as, kDriveActions[i].config1);
+    return as;
+  }
   static std::atomic<int> logged{-1};
   if (logged.exchange(driving) != int(driving))
     PS_LOG("input", "%s", driving ? "driving: controls remapped" : "not driving: controls as they are");
@@ -171,11 +195,12 @@ PadState DriveRemap(uint32_t user, const PadState& pad) {
   // only gives that action. The rest (the left stick, Start, anything unused) pass as they are.
   PadState out = pad;
   for (int i = 0; i < kDriveActionCount; i++) {
-    Clear(out, kDriveActions[i].config1);
+    if (kDriveActions[i].ours && !OwnAction(i)) continue;
+    if (!kDriveActions[i].ours) Clear(out, kDriveActions[i].config1);
     if (binds[i] != C::kNone) Clear(out, binds[i]);
   }
   for (int i = 0; i < kDriveActionCount; i++)
-    if (binds[i] != C::kNone) Add(out, kDriveActions[i].config1, pad, binds[i]);
+    if (binds[i] != C::kNone && !kDriveActions[i].ours) Add(out, kDriveActions[i].config1, pad, binds[i]);
   return out;
 }
 

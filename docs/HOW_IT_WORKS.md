@@ -158,12 +158,23 @@ The overhauls are mods for the PC game. The app has none of their files: it take
   (`mods.cpp`). Files that a mod replaces or adds are given in place of the disc's (`files.cpp`), pictures as the game makes its
   textures (`hd_textures.cpp`), which is also how HD UI works. What the mods' PC plugins do is code of this port:
   Undercover Exposed's car lights (`car_lights.cpp`), for one.
+- **Real headlights and street lamps** (`src/gpu/night_lights.h`, `src/runtime/night_lights.cpp`; options of Undercover Exposed, off by default): the
+  solid draws of the 3D view are drawn once more as each light sees them, into a depth map of its own. Before anything is laid over
+  the picture, a pass takes each pixel's place from its depth and makes its colour brighter by the light that gets there.
 - **While playing** (`mods_live.cpp`). An option changed in the in-game menu makes both versions of the databases, compares them,
-  and writes the differences into the game's own records between two frames. What the game only reads as it starts, new
+  and writes the differences into the game's own records between two frames. What the game has worked out from them and keeps
+  (cars, effects, paints, materials) it works out again (`mods_car.cpp`, `mods_effects.cpp`). What the game only reads as it starts, new
   cars for example, waits for the next Play; the menu leaves those options to the launcher.
 - **Project Reformed's ReShade presets** are done again as passes over the finished frame (`src/gpu/looks.h`).
 - **MW Physics** (`src/runtime/mw/`) is the PC plugin's own code, under its own licence. The game makes its engine, gearbox,
   suspension and tyres as always, then their tables of functions are swapped for the plugin's.
+- **ProStreet handling** (`src/runtime/prostreet/`) is ProStreet's own code: `tools/gen_prostreet.py` takes 448 routines of the
+  recompiled ProStreet (chassis, steering, tyres, engine), which then run beside Undercover's. ProStreet's objects are made in the
+  game's memory, the tables of functions of the game's own are swapped for ones that lead there, and what ProStreet's code asks of
+  its game (body, input, road, attributes) is answered from Undercover's. Its cameras are ProStreet's numbers in the game's own
+  camera, which follows the car by ProStreet's routine then (still in the program, unused) and shakes by its formula. Rivals and police cars have it too: their drivers stay the game's own.
+  Noob's Handling and Sharp Driving are other values for the same cars, worked out as the app is built (`Modded` in the tool)
+  and picked as the game starts.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
 
 ## Not done yet

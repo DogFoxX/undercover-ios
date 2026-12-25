@@ -56,6 +56,8 @@ struct DriveActionInfo {
   const char* id;
   const char* title;
   DriveControl config1;
+  const char* help = nullptr;
+  bool ours = false;  // the port's, not the game's: a press does something here, and the game doesn't get it
 };
 inline constexpr DriveActionInfo kDriveActions[] = {
     {"accelerate", "Accelerate", DriveControl::kRT},
@@ -70,6 +72,8 @@ inline constexpr DriveActionInfo kDriveActions[] = {
     {"gpsMap", "GPS Map", DriveControl::kDpadUp},
     {"raceNow", "Race Now", DriveControl::kDpadDown},
     {"resetCar", "Reset Car", DriveControl::kView},
+    {"cycleLights", "Cycle Lights (Exposed Only)", DriveControl::kL3,
+     "Cycles the player's car lights: Off/On and High Beams; auto on by default. Undercover Exposed only.", true},
 };
 inline constexpr int kDriveActionCount = int(sizeof kDriveActions / sizeof kDriveActions[0]);
 

@@ -20,7 +20,7 @@ std::optional<Mod> Identify(const Archive& a);
 using Progress = std::function<bool(double)>;
 
 // Changes when what a build makes does: an older one is made again.
-constexpr int BuildVersion(Mod m) { return m == Mod::Exposed ? 2 : 1; }
+constexpr int BuildVersion(Mod m) { return m == Mod::Exposed ? 5 : m == Mod::Reformed ? 2 : 1; }
 
 // Everything into `folder` (there already, empty). False: what went wrong is in `err`, empty when stopped.
 bool Build(const std::string& archive, const std::string& iso, const std::string& folder, const Progress& progress, Log& log, std::string* err);

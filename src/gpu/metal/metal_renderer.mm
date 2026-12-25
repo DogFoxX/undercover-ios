@@ -44,6 +44,7 @@
 #include "../looks.h"
 #include "../mip_tail.h"
 #include "../msl.h"
+#include "../night_lights.h"
 #include "../pipeline_record.h"
 #include "../resolve_part.h"
 #include "../shadow_cull.h"
@@ -96,6 +97,7 @@ struct WorkCounters {
   std::atomic<uint64_t> indexedDraws{0}, indexConverts{0}, indexBytes{0};
   std::atomic<uint64_t> shadowsInPlace{0}, shadowBreaks{0}, shadowCopies{0};  // (ShadowPlan)
   std::atomic<uint64_t> worldDraws{0}, worldLeftOut{0}, worldIndices{0}, worldDrawn{0}, worldUnjudged{0};  // (shadow_cull.h)
+  std::atomic<uint64_t> nightLit{0}, nightLate{0}, nightLost{0}, nightCasters{0}, nightMaps{0}, nightWaiting{0};  // (night_lights.h)
   std::atomic<uint64_t> probeNs{0}, probes{0};
   std::atomic<uint64_t> constUploads{0}, texSlotHits{0}, texSlotLookups{0}, texBindsSkipped{0};
   std::atomic<uint64_t> alreadyBoundCacheHits{0};
@@ -982,6 +984,8 @@ class MetalRenderer final : public Renderer {
     NextCommand();
     uint32_t mode = (*regs_)[RB_MODECONTROL] & 7;
     if (mode == 6) {
+      // (the picture is copied away: its light is due, if nothing was laid over it so far)
+      if (night_.found && ((*regs_)[RB_COPY_CONTROL] & 7) < 4 && night::Moment::View(*regs_) && !night_.when.Lit()) NightLight(nullptr);
       Resolve();
       return;
     }
@@ -1136,6 +1140,7 @@ class MetalRenderer final : public Renderer {
     PhaseTimer pt(kPhaseSwap);
     ReleaseDepthCopy();
     ShadowFrameEnds();
+    NightFrameEnds();
     EndEncoder();
     NextCommand();
     ApplyLiveSettings();
@@ -1741,6 +1746,10 @@ class MetalRenderer final : public Renderer {
     if (uploadPos_ + aligned > kUploadSize) {
       bool hadEncoder = encoder_ != nil;
       g_work.uploadSyncs++;
+      if (!night_.casters.empty()) {  // (what they need is in the arena)
+        EndEncoder();
+        DrawNightMaps();
+      }
       Sync();
       if (hadEncoder) needPassRestart_ = true;
     }
@@ -2898,6 +2907,7 @@ class MetalRenderer final : public Renderer {
       }
     }
     if (!hostCount) return;
+    if (!depthOnly && night::Active() && night::Moment::View(r) && night_.when.Due(r)) NightLight(&d);
 
     // Targets.
     uint32_t si = r[RB_SURFACE_INFO], pitch = si & 0x3FFF;
@@ -3403,6 +3413,277 @@ class MetalRenderer final : public Renderer {
     draws_++;
     g_work.draws++;
     if (curRec_ >= 0) passRecs_[curRec_].draws++;
+    if (!depthOnly && indexed && !inParts && night::Active() && !night_.when.Lit() && night::Moment::View(r) && night::Moment::Solid(r))
+      KeepCaster(d, vs, sys, win->buf, indexBuf, indexOff, hostCount, mt);
+  }
+
+  // ------------------------------------------------------------ headlights and street lamps (night_lights.h)
+  // A solid draw of the 3D view, as it was made: drawn again as the lights see it. Its constants stay in the arena until the frame
+  // after the next (Reserve sees to a wrap).
+  struct ViewPipe {
+    std::atomic<int> state{0};  // 0 being made, 1 there, 2 failed
+    id<MTLRenderPipelineState> pipe = nil;
+    std::vector<MslTexture> textures;  // of its pixel shader
+  };
+  struct Caster {
+    std::shared_ptr<ViewPipe> pipe;
+    id<MTLBuffer> mem, arena, index;
+    uint32_t constOff[3], indexOff, count;
+    MTLIndexType type;
+    MTLPrimitiveType prim;
+    MslSystem sys;
+    std::vector<std::pair<id<MTLTexture>, id<MTLSamplerState>>> textures;
+  };
+  struct NightState {
+    night::Moment when;
+    std::vector<Caster> casters;
+    std::unordered_map<uint64_t, std::shared_ptr<ViewPipe>> pipes;
+    bool found = false;                  // this frame's lights are known
+    bool ready = false, begun = false;   // uniforms and views hold for this frame; its maps have been cleared
+    uint32_t across = 0, down = 0;       // the draws' viewport, in guest pixels
+    night::Frame frame;
+    night::Uniforms uniforms;
+    night::View views[night::kViews];
+    id<MTLTexture> maps = nil;
+    id<MTLLibrary> lib = nil;
+    std::map<std::pair<uint32_t, uint32_t>, id<MTLRenderPipelineState>> light;  // (colour format, samples)
+    id<MTLDepthStencilState> depth = nil;
+    dispatch_queue_t queue = nil;
+    bool failed = false, layers = false;
+  } night_;
+
+  // Whether this frame has such lights, told by the first of the view's draws whose constants have the frame's matrix.
+  bool NightFrame(const MslSystem& sys) {
+    if (night_.found) return night_.frame.beams || night_.frame.lamps;
+    if (!night::Find(reinterpret_cast<const float*>(&regs_->v[kConstBlocks[0].reg]), night_.frame)) return false;
+    night_.found = true;
+    night_.across = passW_, night_.down = passH_;
+    night_.ready = night::SetUp(night_.frame, sys.ndcScale, sys.ndcOffset, night_.uniforms, night_.views);
+    return night_.frame.beams || night_.frame.lamps;
+  }
+
+  void KeepCaster(const DrawCall& d, const VsInfo& vs, const MslSystem& sys, id<MTLBuffer> mem, id<MTLBuffer> index, uint32_t indexOff, uint32_t count,
+                  MTLPrimitiveType prim) {
+    if (!NightFrame(sys) || !night_.ready || (!(night_.frame.beamShadow && night_.frame.beams) && !night_.frame.shadowed)) return;
+    if (!vs.textures.empty() || (prim != MTLPrimitiveTypeTriangle && prim != MTLPrimitiveTypeTriangleStrip)) return;
+    // (drawn to another depth range or place: not of the same view)
+    if (sys.ndcScale[0] != night_.uniforms.ndc[0] || sys.ndcScale[1] != night_.uniforms.ndc[1]) return;
+    const bool tested = AlphaTests((*regs_)[RB_COLORCONTROL]);
+    std::shared_ptr<ViewPipe>& pipe = night_.pipes[Mix(d.vs->hash, tested ? d.ps->hash : 0)];
+    if (!pipe) pipe = MakeViewPipe(*d.vs, tested ? d.ps : nullptr);
+    if (pipe->state.load(std::memory_order_acquire) != 1) {
+      g_work.nightWaiting++;
+      return;
+    }
+    Caster c{pipe, mem, upload_[arena_], index, {}, indexOff, count, d.index32() ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, prim, sys, {}};
+    for (uint32_t b = 0; b < 3; b++) c.constOff[b] = es_.constOffset[b] == UINT32_MAX ? 0 : es_.constOffset[b];
+    c.sys.texClass[1] = 0;
+    for (const MslTexture& want : pipe->textures) {  // (as BindTextures has them for this draw: the same fetch constants)
+      const uint32_t* words = &regs_->v[SHADER_CONSTANT_FETCH_00_0 + want.fetchIndex * 6];
+      const TexSlot* slot = nullptr;
+      for (const TexSlot& s : slots_[1])
+        if (s.tex && s.dimension == want.dimension && !memcmp(s.d, words, sizeof s.d)) slot = &s;
+      if (!slot) return;
+      if (c.textures.size() < 16) c.sys.texClass[1] |= uint32_t(slot->drawn) << (2 * c.textures.size());
+      c.textures.emplace_back(slot->tex, slot->sampler);
+    }
+    night_.casters.push_back(std::move(c));
+  }
+
+  // Shaders and pipeline for a caster, made beside the game: until they are there it throws no shadow.
+  std::shared_ptr<ViewPipe> MakeViewPipe(const Shader& vs, const Shader* ps) {
+    auto out = std::make_shared<ViewPipe>();
+    if (!night_.queue)
+      night_.queue = dispatch_queue_create("night lights", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    MslShader v = GenerateViewsMsl(vs, !ps), p;
+    if (ps) {
+      MslPixelOptions o;
+      o.interpolatorMask = vs.interpolatorMask;
+      o.alphaTest = true;
+      p = GeneratePixelMsl(*ps, o);
+      out->textures = p.textures;
+    }
+    const uint64_t vsKey = vs.hash, psKey = ps ? ps->hash : 0;
+    const bool pixel = ps != nullptr;
+    id<MTLDevice> dev = dev_;
+    dispatch_async(night_.queue, ^{
+      @autoreleasepool {
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = CompileMsl(dev, v, false, vsKey, "vertex shader (a light's view)", nullptr);
+        if (pixel) d.fragmentFunction = CompileMsl(dev, p, false, psKey, "pixel shader (a light's view)", nullptr);
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        NSError* err = nil;
+        if (d.vertexFunction && (!pixel || d.fragmentFunction)) out->pipe = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!out->pipe)
+          PS_LOG("metal", "lights: no pipeline for %016llX %016llX: %s", (unsigned long long)vsKey, (unsigned long long)psKey,
+                 err ? err.localizedDescription.UTF8String : "a shader failed");
+        out->state.store(out->pipe ? 1 : 2, std::memory_order_release);
+      }
+    });
+    return out;
+  }
+
+  // The casters kept so far, into the lights' maps. (Outside of a pass.)
+  void DrawNightMaps() {
+    std::vector<Caster> casters;
+    casters.swap(night_.casters);
+    if (!night_.ready || !NightSetUp() || !night_.layers || (casters.empty() && night_.begun)) return;
+    struct ViewArg {
+      float m[4][4];
+      uint32_t layer[4];
+    } views[night::kViews];
+    NSUInteger n = 0, layers = 1;
+    for (int i = 0; i < night::kViews; i++) {
+      if (i ? i > night_.frame.shadowed : !(night_.frame.beams && night_.frame.beamShadow)) continue;
+      memcpy(views[n].m, night_.views[i].m, sizeof views[n].m);
+      views[n++].layer[0] = uint32_t(i);
+      layers = NSUInteger(i) + 1;
+    }
+    if (!n) return;
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = night_.maps;
+    rp.depthAttachment.loadAction = night_.begun ? MTLLoadActionLoad : MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 1;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.renderTargetArrayLength = layers;
+    night_.begun = true;
+    if (measuring_) MeasurePass(rp, "headlights' and lamps' shadows (" + std::to_string(n) + " maps, " + std::to_string(casters.size()) + " draws)");
+    id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+    [e setDepthStencilState:night_.depth];
+    [e setCullMode:MTLCullModeNone];
+    [e setVertexBytes:views length:n * sizeof(ViewArg) atIndex:6];
+    id<MTLRenderPipelineState> pipe = nil;
+    id<MTLBuffer> mem = nil, arena = nil;
+    uint32_t off[3] = {};
+    for (const Caster& c : casters) {
+      if (c.pipe->pipe != pipe) [e setRenderPipelineState:pipe = c.pipe->pipe];
+      const bool pixel = c.pipe->textures.size() > 0;
+      if (c.mem != mem) {
+        mem = c.mem;
+        [e setVertexBuffer:mem offset:0 atIndex:0];
+        [e setVertexBuffer:mem offset:0 atIndex:3];
+        [e setFragmentBuffer:mem offset:0 atIndex:0];
+      }
+      for (uint32_t b = 0; b < 3; b++) {
+        if (c.arena == arena && off[b] == c.constOff[b]) continue;
+        off[b] = c.constOff[b];
+        [e setVertexBuffer:c.arena offset:off[b] atIndex:kConstBlocks[b].index];
+        [e setFragmentBuffer:c.arena offset:off[b] atIndex:kConstBlocks[b].index];
+      }
+      arena = c.arena;
+      [e setVertexBytes:&c.sys length:sizeof c.sys atIndex:2];
+      if (pixel) [e setFragmentBytes:&c.sys length:sizeof c.sys atIndex:2];
+      for (NSUInteger i = 0; i < c.textures.size(); i++) {
+        [e setFragmentTexture:c.textures[i].first atIndex:i];
+        [e setFragmentSamplerState:c.textures[i].second atIndex:i];
+      }
+      [e drawIndexedPrimitives:c.prim indexCount:c.count indexType:c.type indexBuffer:c.index indexBufferOffset:c.indexOff instanceCount:n];
+    }
+    [e endEncoding];
+    dirty_ = true;
+    g_work.nightCasters += casters.size();
+    g_work.nightMaps += n;
+  }
+
+  bool NightSetUp() {
+    if (night_.failed) return false;
+    if (night_.maps) return true;
+    NSError* err = nil;
+    MTLCompileOptions* o = [MTLCompileOptions new];
+    o.fastMathEnabled = NO;  // (a depth of the sky's divides by nothing)
+#define NIGHT_LIGHTS_SHARE(...) #__VA_ARGS__
+    const std::string source = std::string(night::kMetalHead) + NIGHT_LIGHTS_CODE + night::kMetalTail;
+#undef NIGHT_LIGHTS_SHARE
+    night_.lib = [dev_ newLibraryWithSource:@(source.c_str()) options:o error:&err];
+    night_.layers = [dev_ supportsFamily:MTLGPUFamilyApple5];
+    MTLTextureDescriptor* t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                width:night::kMapSize
+                                                                               height:night::kMapSize
+                                                                            mipmapped:NO];
+    t.textureType = MTLTextureType2DArray;
+    t.arrayLength = night::kViews;
+    t.storageMode = MTLStorageModePrivate;
+    t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLDepthStencilDescriptor* d = [MTLDepthStencilDescriptor new];
+    d.depthCompareFunction = MTLCompareFunctionLess;
+    d.depthWriteEnabled = YES;
+    night_.depth = [dev_ newDepthStencilStateWithDescriptor:d];
+    night_.maps = [dev_ newTextureWithDescriptor:t];
+    night_.failed = !night_.lib || !night_.maps;
+    PS_LOG("metal", "headlights and street lamps: %s, shadows %s", night_.failed ? (err ? err.localizedDescription.UTF8String : "no room") : "ready",
+           night_.layers ? "yes" : "no (this GPU can't draw to several maps at once)");
+    return !night_.failed;
+  }
+
+  // The lights go over the picture: its colour is read and made brighter, its depth and the maps are read. `d` is the draw that
+  // comes after (nil: a copy).
+  void NightLight(const DrawCall* d) {
+    night_.when.Done();
+    if (!night_.found || !night_.ready || !(night_.frame.beams || night_.frame.lamps) || !NightSetUp()) {
+      night_.casters.clear();
+      return;
+    }
+    const RegisterFile& r = *regs_;
+    SizeOf size(drawnSize_, DrawnSize::kPicture);
+    const uint32_t pitch = r[RB_SURFACE_INFO] & 0x3FFF, ci = r[RB_COLOR_INFO], fmt = (ci >> 16) & 0xF, rows = 720;
+    uint32_t samples = PassSamples(r[RB_SURFACE_INFO]);
+    if (!MultisampleFormat(ColorTargetFormat(fmt))) samples = 1;
+    RenderTarget& colour = Target(ci & 0xFFF, pitch, fmt, false, rows, samples);
+    RenderTarget& depth = Target(r[RB_DEPTH_INFO] & 0xFFF, pitch, 0, true, rows, samples);
+    if (!colour.tex || !depth.tex || colour.owed || depth.owed) {
+      night_.casters.clear();
+      return;
+    }
+    EndEncoder();
+    if (!night_.layers) night_.casters.clear(), night_.frame.shadowed = 0, night_.frame.beamShadow = false;
+    DrawNightMaps();
+    night::Uniforms& u = night_.uniforms;
+    if (!night_.begun) {  // (no map was drawn: nothing to look into)
+      u.beamF[3] = 0;
+      for (auto& l : u.lamp) l.more[1] = 0;
+    }
+    const auto key = std::make_pair(uint32_t(colour.tex.pixelFormat), samples);
+    __strong id<MTLRenderPipelineState>& pipe = night_.light[key];
+    if (!pipe) {
+      MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [night_.lib newFunctionWithName:@"night_vs"];
+      pd.fragmentFunction = [night_.lib newFunctionWithName:samples > 1 ? @"night_fs_ms" : @"night_fs"];
+      pd.colorAttachments[0].pixelFormat = colour.tex.pixelFormat;
+      pd.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+      pd.rasterSampleCount = samples;
+      NSError* err = nil;
+      pipe = [dev_ newRenderPipelineStateWithDescriptor:pd error:&err];
+      if (!pipe) PS_LOG("metal", "headlights and street lamps: no pipeline: %s", err.localizedDescription.UTF8String), night_.failed = true;
+    }
+    if (!pipe) return;
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.renderTargetWidth = SX(pitch);
+    rp.renderTargetHeight = SY(rows);
+    rp.colorAttachments[0].texture = colour.tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (measuring_) MeasurePass(rp, "headlights' and lamps' light");
+    id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+    u.count[2] = 2.f / float(SX(night_.across)), u.count[3] = 2.f / float(SY(night_.down));
+    u.count[1] = ColorTargetScale(fmt);
+    [e setRenderPipelineState:pipe];
+    [e setFragmentBytes:&u length:sizeof u atIndex:0];
+    [e setFragmentTexture:depth.tex atIndex:0];
+    [e setFragmentTexture:night_.maps atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    dirty_ = true;
+    g_work.passes++;
+    g_work.nightLit++;
+    if (!d) g_work.nightLate++;
+  }
+
+  void NightFrameEnds() {
+    if (night::Active() && !night_.casters.empty()) g_work.nightLost++;
+    night_.when.FrameEnds();
+    night_.casters.clear();
+    night_.found = night_.ready = night_.begun = false;
   }
 
   // A pipeline made here (not prebuilt) is recorded for the next prebuild.
@@ -4756,6 +5037,12 @@ MetalPresentStats GetMetalStats() {
   s.worldIndices = g_work.worldIndices.load();
   s.worldDrawn = g_work.worldDrawn.load();
   s.worldUnjudged = g_work.worldUnjudged.load();
+  s.nightLit = g_work.nightLit.load();
+  s.nightLate = g_work.nightLate.load();
+  s.nightLost = g_work.nightLost.load();
+  s.nightCasters = g_work.nightCasters.load();
+  s.nightMaps = g_work.nightMaps.load();
+  s.nightWaiting = g_work.nightWaiting.load();
   s.indexConverts = g_work.indexConverts.load();
   s.indexBytes = g_work.indexBytes.load();
   s.presentUs = g_work.presentUs.load();

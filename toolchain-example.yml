@@ -13,6 +13,13 @@ game:
 # out to build the app without HD UI. The overhauls aren't needed here: the app installs those on the phone.
 mods: D:/Undercover/mods
 
+# Optional: Need for Speed ProStreet, for the app's ProStreet handling. Both lines, or neither.
+prostreet:
+  # github.com/DogFoxX/prostreet-ios on this machine, its IPA built there once from your own copy of ProStreet.
+  port: D:/prostreet-ios
+  # ProStreet's Energizer Pack: the package, or a folder it is in. It has the values of all the cars.
+  dlc: D:/ProStreet/DLC/Energizer Pack
+
 toolchains:
   ios_sdk: toolchain/sdk/iPhoneOS27.2.sdk       # from Xcode, with tools/extract_sdk.py
   xenonrecomp: toolchain/XenonRecomp             # git clone, commit ddd128b, with submodules

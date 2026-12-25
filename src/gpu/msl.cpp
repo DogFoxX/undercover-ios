@@ -1050,6 +1050,31 @@ static XeVsOut xe_lerp_rect(XeVsOut p, XeVsOut q, XeVsOut o) {
   return out;
 }
 
+MslShader GenerateViewsMsl(const Shader& vs, bool plain) {
+  MslShader out = GenerateVertexMsl(vs);
+  std::string& o = out.source;
+  // The vertex function becomes one that another can call.
+  const size_t at = o.find("vertex XeVsOut xe_vs(");
+  size_t end = o.find(") {\n", at);
+  std::string head = o.substr(at, end - at), args = "vid, mem, kv, sys, imm, kp, km";
+  for (size_t i = 0; i < out.textures.size(); i++) args += Fmt(", tex%zu, smp%zu", i, i);
+  std::string called = "static XeVsOut xe_vs_at(" + head.substr(head.find('(') + 1), outer = head.substr(head.find('(') + 1);
+  for (size_t a; (a = called.find(" [[")) != std::string::npos;) called.erase(a, called.find("]]", a) + 2 - a);
+  o.replace(at, end - at, called);
+  o += "\nstruct XeView { float4 m[4]; uint4 layer; };\nstruct XeViewOut {\n  float4 pos [[position]];\n  uint layer [[render_target_array_index]];\n";
+  const uint32_t interp = plain ? 0 : vs.interpolatorMask;
+  for (uint32_t i = 0; i < 16; i++)
+    if (interp & (1u << i)) o += Fmt("  float4 o%u [[user(o%u)]];\n", i, i);
+  o += "};\nvertex XeViewOut xe_views(" + outer + ",\n    constant XeView* views [[buffer(6)]], uint inst [[instance_id]]) {\n";
+  o += "  XeVsOut v = xe_vs_at(" + args + ");\n  XeViewOut o;\n  constant XeView& to = views[inst];\n";
+  o += "  o.pos = to.m[0] * v.pos.x + to.m[1] * v.pos.y + to.m[2] * v.pos.w + to.m[3];\n  o.layer = to.layer.x;\n";
+  for (uint32_t i = 0; i < 16; i++)
+    if (interp & (1u << i)) o += Fmt("  o.o%u = v.o%u;\n", i, i);
+  o += "  return o;\n}\n";
+  out.entry = "xe_views";
+  return out;
+}
+
 MslShader GeneratePixelMsl(const Shader& ps, const MslPixelOptions& opt) {
   Gen g(ps, true);
   std::string body = g.Body(), prog = g.Program();

@@ -1,5 +1,6 @@
 #include "music.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -108,6 +109,12 @@ bool MoreSongs(const Bytes& map, const Bytes& music, uint64_t from, const GameDi
     put(&h[(heads + i) * 16], 0x0404BB80), put(&h[(heads + i) * 16 + 4], 0x40000000 | samples);
     tail.insert(tail.end(), song.begin(), song.end()), close();
   }
+  // The list goes by place: the game takes the first piece in it that isn't before the one it wants (8297CC38). Out of order, the
+  // first piece, now behind the disc's others, was what it found for each of those. (By their number, +4, it looks at all.)
+  std::vector<Bytes> list;
+  for (uint32_t i = 0; i < pieces; i++) list.emplace_back(h.begin() + 40 + i * kEntry, h.begin() + 40 + (i + 1) * kEntry);
+  std::stable_sort(list.begin(), list.end(), [](const Bytes& a, const Bytes& b) { return Be(&a[12]) < Be(&b[12]); });
+  for (uint32_t i = 0; i < pieces; i++) memcpy(&h[40 + i * kEntry], list[i].data(), kEntry);
   // The small parts: places, and the .MUS's name and how long its head is.
   for (size_t i = M[4]; i < M[8]; i++) r[i] = m[i];
   if (D[8] - D[4] != M[8] - M[4] || Be(&map[(M[8] - 3) * 4]) != d[D[8] - 3] || d[D[8] - 2] != kDiscHead) return no("the music's map isn't as expected");

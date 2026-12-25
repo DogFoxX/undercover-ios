@@ -315,7 +315,15 @@ static UIView* ActionRow(PSRemapRows* rows, const rt::DriveActionInfo& a) {
   bind.font = [UIFont systemFontOfSize:15];
   bind.textAlignment = NSTextAlignmentRight;
   [bind setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-  UIStackView* line = [[UIStackView alloc] initWithArrangedSubviews:@[ name, [UIView new], icon, bind ]];
+  UIView* what = name;
+  if (a.help) {
+    UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ name, PSHelp(@(a.help)) ]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 2;
+    what = text;
+    row.accessibilityHint = @(a.help);
+  }
+  UIStackView* line = [[UIStackView alloc] initWithArrangedSubviews:@[ what, [UIView new], icon, bind ]];
   line.spacing = 8;
   line.alignment = UIStackViewAlignmentCenter;
   line.userInteractionEnabled = NO;

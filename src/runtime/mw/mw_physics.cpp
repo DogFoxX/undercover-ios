@@ -479,11 +479,16 @@ void SetMwPhysics(bool on, bool rivals, bool police, bool revLimiter) {
 }  // namespace rt
 
 // ---- Hooks ----
+void ProStreetPart(PPCContext& ctx, uint8_t* base, uint32_t answer, uint32_t vehicle, uint32_t mechanic);
+void ProStreetMade(PPCContext& __restrict ctx, uint8_t* base, bool engine);
+void ProStreetGone(uint32_t object, bool engine);
+void ProStreetVehicle(PPCContext& ctx, uint8_t* base, uint32_t vehicle);
 // Which part a vehicle gets (r3: the answer, a name's hash, r4: the vehicle, r5: which kind of part).
 PPC_FUNC_IMPL(__imp__sub_826847D0);
 PPC_FUNC(sub_826847D0) {
   const uint32_t answer = ctx.r3.u32, vehicle = ctx.r4.u32, mechanic = rt::Ld32(ctx.r5.u32);
   __imp__sub_826847D0(ctx, base);
+  ProStreetPart(ctx, base, answer, vehicle, mechanic);
   const bool engine = mechanic == mw::BEHAVIOR_MECHANIC_ENGINE.Hash(), chassis = mechanic == mw::BEHAVIOR_MECHANIC_SUSPENSION.Hash();
   if (!mw::g_on || (!engine && !chassis)) return;
   const auto r3 = ctx.r3;
@@ -500,6 +505,7 @@ PPC_FUNC(sub_826847D0) {
 PPC_FUNC_IMPL(__imp__sub_826E5DB8);
 PPC_FUNC(sub_826E5DB8) {
   __imp__sub_826E5DB8(ctx, base);
+  ProStreetMade(ctx, base, false);
   mw::TakeOver<mw::SuspensionRacerMW>(ctx, base, ctx.r3.u32, 0, mw::kChassisHuman);
 }
 PPC_FUNC_IMPL(__imp__sub_826EE648);
@@ -510,23 +516,26 @@ PPC_FUNC(sub_826EE648) {
 PPC_FUNC_IMPL(__imp__sub_826FDED8);
 PPC_FUNC(sub_826FDED8) {
   __imp__sub_826FDED8(ctx, base);
+  ProStreetMade(ctx, base, true);
   mw::TakeOver<mw::EngineRacer>(ctx, base, ctx.r3.u32, 2, mw::kEngineRacer);
 }
 // And the destructors.
-#define FORGET(function)                    \
+#define FORGET(function, gone)              \
   PPC_FUNC_IMPL(__imp__##function);         \
   PPC_FUNC(function) {                      \
     if (mw::g_on) mw::Forget(ctx.r3.u32);   \
+    gone;                                   \
     __imp__##function(ctx, base);           \
   }
-FORGET(sub_826E6418)
-FORGET(sub_826EE8A0)
-FORGET(sub_826FDF80)
+FORGET(sub_826E6418, ProStreetGone(ctx.r3.u32, false))
+FORGET(sub_826EE8A0, )
+FORGET(sub_826FDF80, ProStreetGone(ctx.r3.u32, true))
 
 // A vehicle is made: how hard it is to turn over and around (TENSOR_SCALE, the first of its car's values) is Most Wanted's,
 // for all who drive one of these cars, as the plugin has it: in the record by the car's name and those right under it.
 PPC_FUNC_IMPL(__imp__sub_82684B60);
 PPC_FUNC(sub_82684B60) {
+  ProStreetVehicle(ctx, base, ctx.r3.u32);
   if (mw::g_on) {
     const PPCContext saved = ctx;
     const uint32_t vehicle = ctx.r3.u32;

@@ -16,6 +16,7 @@
 
 #include "gyro.h"
 #include "rt.h"
+#include "startup.h"
 
 namespace rt {
 namespace {
@@ -109,6 +110,7 @@ PPC_FUNC(sub_824C72C0) {
     menu |= !isHud && Byte(p + 0x28) && (Ld32(p + 0x20) || PackageName(p) == "FEAnyMovie.fng");
   }
   g_driving = hud && !menu && Ld32(kScene) == 0;
+  if (menu) NoteScreenWaits();
   PauseIfHeld();
 #ifndef __APPLE__
   Desktop(engine);

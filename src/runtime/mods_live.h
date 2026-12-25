@@ -33,6 +33,13 @@ uint32_t LiveRecord(uint32_t cls, uint32_t key);
 uint32_t RemakeCars(PPCContext& ctx, uint8_t* base);
 void ForgetCars();
 
+// What the game keeps worked out from these records (effects, paints, materials, flares) is worked out again (mods_effects.cpp).
+struct Name {
+  uint32_t cls, key;
+};
+void RemakeEffects(PPCContext& ctx, uint8_t* base, const std::vector<Name>& changed);
+void ForgetEffects();
+
 // For tests: compares the game's records with what they should be; the number of values that differ.
 uint32_t CheckLive(PPCContext& ctx, uint8_t* base, Vault& v, const char* name, bool tell);
 

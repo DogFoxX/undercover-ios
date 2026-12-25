@@ -58,6 +58,8 @@ NSString* PSShortDateTime(NSDate* d);
 NSString* PSPlayTime(int64_t seconds);
 
 // ---- settings.json ----
+// The Game, Controls and Cheats tabs' settings are the active profile's own, in <its folder>/settings.json;
+// the others are for all, in PSSettingsPath(). Without a profile that has them all, for the first one.
 @interface PSSettings : NSObject
 @property(nonatomic) BOOL showFpsCounter;
 @property(nonatomic, copy) NSString* fpsCounterPosition;   // "left" | "right"
@@ -81,6 +83,8 @@ NSString* PSPlayTime(int64_t seconds);
 - (NSString*)usedOverhaul;                       // the same, "off" while its files aren't built (Mods.h)
 // Most Wanted's driving physics (src/runtime/mw/): in place of the game's, whatever the overhaul.
 @property(nonatomic) BOOL mwPhysics;
+@property(nonatomic) BOOL proStreet;  // as picked
+- (BOOL)usesProStreet;                             // the same, off with an overhaul or MW Physics, or in an app built without it
 @property(nonatomic) BOOL hdUi;
 // Their options: each one's values, the default first (hdUiButtons: the connected controller's, until one is picked).
 + (NSDictionary<NSString*, NSArray<NSString*>*>*)modOptionValues;
@@ -213,8 +217,11 @@ typedef struct {
 // A stick deadzone as a fraction (0 for default and off).
 + (double)deadzoneFraction:(NSString*)v;
 - (void)save;
-// Every setting back to its default (mods and cheats too), and saved. Nothing else:
-// the profiles, saves, game, update and DLC aren't settings.
+// The active profile's folder (nil: there is none) and all of them. Reads its own settings: at the launcher's
+// start and whenever the profiles may have changed. Not while the game runs.
+- (void)useProfile:(NSString*)dir of:(NSArray<NSString*>*)all;
+// Every setting back to its default (mods and cheats too), and saved; of the profiles' own only the
+// active one's. Nothing else: the profiles, saves, game, update and DLC aren't settings.
 - (void)resetToDefaults;
 - (NSDictionary*)dictionary;
 @end

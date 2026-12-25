@@ -51,7 +51,7 @@ python tools/extract_sdk.py Xcode_27.2.xip toolchain/sdk
 
 That makes `toolchain/sdk/iPhoneOS27.2.sdk`.
 
-## 3. The game and HD UI
+## 3. The game, HD UI and ProStreet
 
 - **The disc image**: the US Xbox 360 disc of Need for Speed Undercover as an `.iso` (Title ID
   `45410876`, Media ID `37D3322A`), dumped from your own disc.
@@ -61,11 +61,16 @@ That makes `toolchain/sdk/iPhoneOS27.2.sdk`.
   [HD UI](https://github.com/Gxbbykko/Undercover-HD-User-Interface-Package), its zip as it comes. The build makes it into
   the app's packs. No part of it is in this repo; `assets/mods/` is ignored by git, so it is a good place. Other
   files in the folder are left alone.
+- **Need for Speed ProStreet** (optional), for the app's ProStreet handling: the
+  [ProStreet port](https://github.com/DogFoxX/prostreet-ios)'s folder with its IPA built once, which leaves ProStreet's
+  recompiled code there (its source is needed too: the numbers of Noob's Handling, Sharp Driving and the Centered Hood Cam are in it), and ProStreet's Energizer
+  Pack DLC, whose database has all the cars. Both are only read. This repo
+  has just a list of addresses and names (`recomp/prostreet_handling.json`), nothing of ProStreet's code or data.
 
 ## 4. toolchain.yml
 
 Copy `toolchain-example.yml` to `toolchain.yml` at the project root and set where each of
-the above is. `mods` can be left out: the app is then built without HD UI. Relative paths are relative to the file itself. `toolchain.yml` isn't
+the above is. `mods` can be left out: the app is then built without HD UI. So can `prostreet`: then without the ProStreet handling. Relative paths are relative to the file itself. `toolchain.yml` isn't
 committed. A toolchain file kept elsewhere is passed with `--toolchains <file>`.
 
 ## 5. version.yml
@@ -104,7 +109,8 @@ The steps, in order:
 5. `tools/build_guest.py`: that code compiled for arm64
 6. `tools/build_ffmpeg.py`: FFmpeg's XMA decoder (with a few changes, listed in that file), and its MP3 decoder for the mods' sounds
 7. `tools/gen_hdui.py`: HD UI's packs, to `out/mods/app` (when `mods` is set)
-8. The app, linked and packed into the IPA
+8. `tools/gen_prostreet.py`: ProStreet's car physics and the values of its cars and cameras, to `out/prostreet` (when `prostreet` is set)
+9. The app, linked and packed into the IPA
 
 The other mods need nothing here. The overhauls are never in the IPA: the app makes them on the phone from the player's
 own downloads (`src/modbuild`). MW Physics and Music in Free Roam are code of the app.

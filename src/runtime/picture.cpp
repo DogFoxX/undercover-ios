@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "boot.h"
+#include "prostreet.h"
 #include "rt.h"
 #include "shadow.h"
 
@@ -37,10 +38,19 @@ void SetShadows(bool drawn) { g_shadows.store(drawn, std::memory_order_relaxed);
 
 // Whether the picture is blurred now (r3). The routine that draws the blur asks at 8275CF50; without
 // it that one goes on as it does for a slow car. Anyone else gets the game's own answer.
+// How strong it is goes by the camera's speed, in ProStreet's program (822836B8) by the same sum, but there from 10 to
+// 130 m/s and here from 40 to 140 mph (+108, +112 of its settings): with ProStreet's camera views it is ProStreet's.
 PPC_FUNC_IMPL(__imp__sub_82751238);
 PPC_FUNC(sub_82751238) {
   const bool toDraw = uint32_t(ctx.lr) == 0x8275CF54;
-  __imp__sub_82751238(ctx, base);
+  if (rt::ProStreetViews()) {
+    const uint32_t from = ctx.r3.u32 + 108, to = ctx.r3.u32 + 112, was[2] = {rt::Ld32(from), rt::Ld32(to)};
+    rt::St32(from, 0x41B2F5C3), rt::St32(to, 0x439167AE);  // 22.37 and 290.81 mph
+    __imp__sub_82751238(ctx, base);
+    rt::St32(from, was[0]), rt::St32(to, was[1]);
+  } else {
+    __imp__sub_82751238(ctx, base);
+  }
   ReadSwitches();
   if (toDraw && !g_motionBlur.load(std::memory_order_relaxed)) ctx.r3.u64 = 0;
 }

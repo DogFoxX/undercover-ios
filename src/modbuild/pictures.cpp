@@ -483,7 +483,7 @@ void Encode(const std::vector<uint8_t>& im, int w, int h, int f, Bytes* out) {
 }  // namespace
 
 // Half as large, each side at least 1. Colours count by how much is seen of them.
-void Half(std::vector<uint8_t>* im, int* w, int* h) {
+void Half(std::vector<uint8_t>* im, int* w, int* h, bool sky) {
   const int W = std::max(*w / 2, 1), H = std::max(*h / 2, 1), sx = *w / W, sy = *h / H;
   std::vector<uint8_t> o(size_t(W) * H * 4);
   for (int y = 0; y < H; y++)
@@ -496,7 +496,7 @@ void Half(std::vector<uint8_t>* im, int* w, int* h) {
           a += p[3], n++;
         }
       uint8_t* t = &o[(size_t(y) * W + x) * 4];
-      for (int k = 0; k < 3; k++) t[k] = uint8_t(a ? (c[k] + a / 2) / a : (plain[k] + n / 2) / n);
+      for (int k = 0; k < 3; k++) t[k] = uint8_t(a && !sky ? (c[k] + a / 2) / a : (plain[k] + n / 2) / n);
       t[3] = uint8_t((a + n / 2) / n);
     }
   im->swap(o), *w = W, *h = H;
@@ -509,11 +509,13 @@ PackEntry MakeEntry(const Picture& p, bool mips, int side) {
   e.key = p.key;
   std::vector<uint8_t> im = Decode(p);
   int w = p.w, h = p.h;
-  while (std::max(w, h) > side) Half(&im, &w, &h);
+  // A sky's alpha isn't how much is seen of it but how it glows: its colours count everywhere.
+  const bool sky = !p.name.compare(0, 9, "SKY_STYLE");
+  while (std::max(w, h) > side) Half(&im, &w, &h, sky);
   const bool asIs = w == p.w && p.format != kArgb;
   e.w = w, e.h = h;
   int f = asIs ? p.format : kDxt5;
-  bool white = f == kDxt5, any = false;
+  bool white = f == kDxt5 && !sky, any = false;
   for (size_t i = 0; white && i < im.size(); i += 4)
     if (im[i + 3] > 8) any = true, white = im[i] >= 247 && im[i + 1] >= 247 && im[i + 2] >= 247;
   if (white && any) f = kAlpha;  // (half the room)
@@ -522,7 +524,7 @@ PackEntry MakeEntry(const Picture& p, bool mips, int side) {
   for (e.levels = 1; most > 1 && (mips || e.levels < 2); most >>= 1) e.levels++;  // (never drawn much smaller without `mips`)
   Bytes d;
   for (int i = 0; i < e.levels; i++) {
-    if (i) Half(&im, &w, &h);
+    if (i) Half(&im, &w, &h, sky);
     if (i || !asIs) Encode(im, w, h, f, &d);
     else if (f == kAlpha) for (size_t k = 0; k + 16 <= p.data.size(); k += 16) d.insert(d.end(), p.data.begin() + k, p.data.begin() + k + 8);
     else d = p.data;

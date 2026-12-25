@@ -160,7 +160,7 @@ static void Exposed(PSModRowList* r, BOOL mw) {
     [r on:@"New Rivals" help:@"Rivals in the new cars" name:@"exposedPresets"];
     [r atPlay];
   }
-  [r on:@"Boss Cars" help:@"Bosses' cars as strong as the mod's rivals" name:@"exposedBosses"];
+  [r on:@"Boss Cars" help:@"Bosses' cars as strong as the mod's rivals. From the next race" name:@"exposedBosses"];
   [r on:@"Physics" help:@"Surfaces, and collisions between cars" name:@"exposedPhysics"];
   [r greyIf:mw];
   [r on:@"Performance" help:@"New performance for all cars. Best with Physics" name:@"exposedRetunes"];
@@ -177,14 +177,14 @@ static void Exposed(PSModRowList* r, BOOL mw) {
         names:@[ @"Default", @"Vanilla", @"Gear Ratios", @"Final Drive", @"Suspension", @"Brakes and Tyres" ]];
   [r part:@"Rival Difficulty" help:nil name:@"exposedRivalSkill"];
   if ([st modOptionOn:@"exposedRivalSkill"]) [r pick:@"Difficulty" name:@"exposedDifficulty" names:@[ @"Medium", @"Easy", @"Hard" ]];
-  [r on:@"Police" help:@"A little more aggressive" name:@"exposedPolice"];
+  [r on:@"Police" help:@"A little more aggressive when they box you in" name:@"exposedPolice"];
   [r on:@"Heat" help:@"How the police react to what you do" name:@"exposedHeat"];
-  [r on:@"No Police Patrols" help:@"None in free roam and races" name:@"exposedNoPatrols"];
-  [r on:@"Traffic" help:@"More kinds of cars in free roam" name:@"exposedTraffic"];
-  [r on:@"Unlocks" help:@"Various things are unlocked" name:@"exposedUnlocks"];
+  [r on:@"No Police Patrols" help:@"None in free roam and races. Those already there stay" name:@"exposedNoPatrols"];
+  [r on:@"Traffic" help:@"More kinds of cars in free roam, as new ones come along" name:@"exposedTraffic"];
+  [r on:@"Unlocks" help:@"Various things in the shops are unlocked, from your next visit" name:@"exposedUnlocks"];
   [r on:@"Starter Cars" help:@"A choice of cars for a new career" name:@"exposedStarters"];
   [r atPlay];
-  [r on:@"More Race Songs" help:@"Five more" name:@"exposedMusic"];
+  [r on:@"More Race Songs" help:@"Five more, from the next race" name:@"exposedMusic"];
   const BOOL dlc = PSChallengeDlc() != nil;
   [r on:@"Challenge Series" help:!dlc ? @"Needs the Challenge Series Expansion DLC" : @"Other cars and rules in its events. Needs New Cars" name:@"exposedChallenges"];
   [r greyIf:!dlc || ![st modOptionOn:@"exposedCars"]];
@@ -194,13 +194,26 @@ static void Exposed(PSModRowList* r, BOOL mw) {
   if ([st modOptionOn:@"exposedVisuals"]) {
     [r pick:@"Time of Day" name:@"exposedTime" names:@[ @"Day", @"Day and Night", @"Night", @"24-Minute Cycle", @"Vanilla" ]];
     [r note:@"Day and Night: each district has its own. 24-Minute Cycle: a whole day passes in 24 minutes of driving"];
+    if ([@[ @"daynight", @"night", @"cycle" ] containsObject:[st modOption:@"exposedTime"]]) {
+      [r pick:@"Night Brightness" name:@"exposedNight" names:@[ @"Normal", @"Bright", @"Dark" ]];
+      [r note:@"How light the world and the cars are by night. Normal is as the mod has it where a career starts"];
+    }
   }
-  [r on:@"Car Lights" help:@"Headlights and tail lights light the road, and go on by themselves when it gets dark" name:@"exposedLights"];
+  [r part:@"Car Lights" help:@"Headlights and tail lights go on by themselves when it gets dark, and light the road" name:@"exposedLights"];
+  if ([st modOptionOn:@"exposedLights"]) {
+    [r part:@"Real Headlights" help:@"Yours light up walls, signs and other cars, not only the road. Makes the phone warmer" name:@"exposedBeams"];
+    if ([st modOptionOn:@"exposedBeams"]) [r on:@"Headlight Shadows" help:@"What they light throws a shadow" name:@"exposedBeamShadows"];
+  }
   [r part:@"World Map Patch" help:@"Lit windows, signs and new race barriers" name:@"exposedWorld"];
   [r atPlay];
   if ([st modOptionOn:@"exposedWorld"]) {
     [r pick:@"Race Barriers" name:@"exposedBarriers" names:@[ @"Yellow Neon", @"Cyan Neon", @"Green Neon", @"Purple Neon", @"Red Neon", @"Exient" ]];
     [r atPlay];
+    [r pick:@"Street Lamp Light" name:@"exposedLamps" names:@[ @"Mod's Own", @"Brighter", @"Bright" ]];
+    [r note:@"By night. The mod's own is hardly seen: Brighter is twice, Bright four times as strong"];
+    [r part:@"Real Street Lamps" help:@"By night they light up the road, walls and cars around them. Makes the phone warmer" name:@"exposedRealLamps"];
+    if ([st modOptionOn:@"exposedRealLamps"])
+      [r on:@"Street Lamp Shadows" help:@"From the four nearest lamps in view. Costs the most" name:@"exposedLampShadows"];
   }
   [r on:@"Shading" help:nil name:@"exposedShading"];
   [r on:@"Paint and Metal" help:nil name:@"exposedPaint"];
@@ -209,7 +222,7 @@ static void Exposed(PSModRowList* r, BOOL mw) {
   [r part:@"Cameras" help:@"With more sense of speed" name:@"exposedCameras"];
   if ([st modOptionOn:@"exposedCameras"]) {
     [r on:@"Dodge Effect" help:@"As you just miss a car" name:@"exposedDodge"];
-    [r on:@"Your View in Highway Battles" help:@"They don't switch to the bumper view" name:@"exposedHighway"];
+    [r on:@"Your View in Highway Battles" help:@"They don't switch to the bumper view. From the next one" name:@"exposedHighway"];
   }
   [r part:@"Nitrous Effect" help:@"Like in Carbon" name:@"exposedNitrousLook"];
   if ([st modOptionOn:@"exposedNitrousLook"]) {
@@ -219,6 +232,7 @@ static void Exposed(PSModRowList* r, BOOL mw) {
   [r pick:@"Route Colour"
       name:@"exposedRoute"
       names:@[ @"Orange", @"Blue", @"White", @"Red", @"Green", @"Purple", @"Vanilla" ]];
+  [r note:@"The line on the map while a route is set, and in races"];
   [r part:@"Textures"
       help:hd ? @"HUD, map, number plates and the cars' badges" : @"Needs an A17 Pro chip or newer"
       name:@"exposedTextures"];

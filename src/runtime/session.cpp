@@ -16,6 +16,7 @@
 #include "gpu.h"
 #include "pause.h"
 #include "rt.h"
+#include "startup.h"
 #include "threads.h"
 #include "touch_drive.h"
 #include "touch_ui.h"
@@ -58,6 +59,7 @@ void Shutdown(const std::function<void()>& releaseRenderer) {
   LoaderReset();
   TouchReset();
   DrivingReset();
+  StartupReset();
   FreeRoamMusicReset();
   TouchDriveReset();
   MemoryShutdown();

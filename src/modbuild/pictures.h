@@ -38,7 +38,7 @@ bool WritePack(const std::string& path, std::vector<PackEntry> e, std::string* e
 
 // Pixels as RGBA, one byte each.
 std::vector<uint8_t> Decode(const Picture& p);
-void Half(std::vector<uint8_t>* rgba, int* w, int* h);  // half as large, each side at least 1
+void Half(std::vector<uint8_t>* rgba, int* w, int* h, bool sky = false);  // half as large, each side at least 1
 void EncodeDxt5(const std::vector<uint8_t>& rgba, int w, int h, Bytes* out);
 
 // Files of a mod's own in place of the game's (src/runtime/files.cpp): written one after the other.

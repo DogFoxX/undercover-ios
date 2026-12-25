@@ -150,6 +150,9 @@ struct MetalPresentStats {
   uint64_t shadowsInPlace = 0, shadowBreaks = 0, shadowCopies = 0;  // shadow maps drawn where the game copies them to; times that was given up; copies for a linear filter
   // World geometry in the shadow maps (shadow_cull.h): draws, those left out whole, indices, those drawn, draws not judged.
   uint64_t worldDraws = 0, worldLeftOut = 0, worldIndices = 0, worldDrawn = 0, worldUnjudged = 0;
+  // Headlights and street lamps (night_lights.h): frames lit, those only as the picture was copied, those not lit though there were
+  // casters; draws and maps for the shadows; draws whose pipeline wasn't there yet.
+  uint64_t nightLit = 0, nightLate = 0, nightLost = 0, nightCasters = 0, nightMaps = 0, nightWaiting = 0;
   uint64_t racePasses = 0;  // of passes, those of the 3D view (1280 across, with depth)
   uint64_t colourUnstored = 0;  // of resolvedInPass, the 4x image not stored (the copy clears it)
   uint64_t resolvedInPass = 0, inPassUnused = 0;  // of 4x resolves, averaged as their pass ended (not copied); averaged for a copy that didn't come

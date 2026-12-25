@@ -24,6 +24,8 @@ PATHS = {
     "game.iso": ("the US Xbox 360 disc image (.iso)", None),
     "game.tu3": ("Title Update 3 (TU3.zip, or the TU package itself)", None),
     "mods": ("the folder with HD UI's download", None),
+    "prostreet.port": ("the ProStreet port's project folder", os.path.join("recomp", "prostreet.toml")),
+    "prostreet.dlc": ("ProStreet's Energizer Pack", None),
     "toolchains.ios_sdk": ("the iPhoneOS SDK", "SDKSettings.json"),
     "toolchains.xenonrecomp": ("the XenonRecomp clone", "XenonRecomp"),
     "toolchains.ffmpeg": ("the FFmpeg clone", "configure"),
@@ -32,7 +34,7 @@ PATHS = {
                                                                                          "vcvars64.bat")),
     "toolchains.git_bash": ("Git for Windows' bash.exe", None),
 }
-OPTIONAL = {"mods"}  # (without it the app is built without HD UI)
+OPTIONAL = {"mods", "prostreet.port", "prostreet.dlc"}  # (without them the app is built without HD UI, without the ProStreet handling)
 
 
 def _yaml(path):

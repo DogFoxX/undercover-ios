@@ -191,6 +191,8 @@ Bytes Normals(const std::vector<uint8_t>& px, int w, int h) {
   return o;
 }
 
+constexpr size_t kPlatformPart = 0x7C;  // of a car's texture, however long its name is (up to 35)
+
 bool OnePicture(const Bytes& b, Bytes* out, std::string* why) {
   const auto bad = [&](const char* w) { return *why = w, false; };
   if (b.size() < 0x108) return bad("a picture ends too early");
@@ -212,6 +214,7 @@ bool OnePicture(const Bytes& b, Bytes* out, std::string* why) {
     d.clear(), EncodeDxt5(Decode(p), w, h, &d), p.format = kDxt5, mips = 1;
   }
   const size_t nameEnd = 89 + b[88];
+  if (nameEnd > kPlatformPart) return bad("a picture's name is too long");
   std::string name(reinterpret_cast<const char*>(&b[89]), strnlen(reinterpret_cast<const char*>(&b[89]), b[88]));
   const bool normal = name.size() > 2 && !name.compare(name.size() - 2, 2, "_N");
   const int bytes = p.format == kDxt1 ? 8 : 16;
@@ -237,7 +240,7 @@ bool OnePicture(const Bytes& b, Bytes* out, std::string* why) {
   out->assign(b.begin(), b.begin() + nameEnd);
   Set32(&(*out)[28], uint32_t(tiled.size())), Set32(&(*out)[32], 0), Set32(&(*out)[36], uint32_t(first));
   (*out)[46] = normal ? 0x27 : p.format == kDxt1 ? 0x22 : p.format == kDxt3 ? 0x24 : 0x26, (*out)[50] = uint8_t(levels);
-  Fill(*out, 4, 0);
+  out->resize(kPlatformPart);
   for (int i = 0; i < 8; i++) Put32(*out, i == 5 ? 0x1A200100u | (normal ? 0x71 : 0x40 | p.format) : 0);
   out->resize(0x1000), out->insert(out->end(), tiled.begin(), tiled.end());
   return true;

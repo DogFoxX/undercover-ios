@@ -404,6 +404,7 @@ void ModsFrame(PPCContext& ctx, uint8_t* base) {
   }
   const auto start = std::chrono::steady_clock::now();
   LiveCounts all;
+  std::vector<Name> changed;
   uint32_t events = 0;
   {
     std::lock_guard<std::mutex> l(g_mu);
@@ -414,6 +415,10 @@ void ModsFrame(PPCContext& ctx, uint8_t* base) {
         if (!v || !(vault = rt::Ld32(v))) continue;  // (an event that isn't loaded)
       }
       LiveCounts c;
+      for (const Change& change : part.changes) {
+        const RecordImage& r = change.is ? change.after : change.before;
+        changed.push_back({r.cls, r.key});
+      }
       ApplyLive(ctx, base, part.changes, part.stays, vault, &c);
       PS_LOG("mods", "changed in %s: %u values, %u fields, %u records%s", part.name.c_str(), c.values, c.fields, c.records,
              c.left ? (", " + std::to_string(c.left) + (part.stays ? " not possible" : " when it is loaded again")).c_str() : "");
@@ -427,6 +432,7 @@ void ModsFrame(PPCContext& ctx, uint8_t* base) {
     }
     std::atomic_store(&g_now, p->choice);
     RemakeCars(ctx, base);
+    RemakeEffects(ctx, base, changed);
     ChangeColourTables(p->colourTables);
     if (p->pictures) PS_LOG("mods", "%u pictures changed", ShowPictures());
     PS_LOG("mods", "changed while the game runs: %u values, %u fields, %u records, %u events%s; %.0f ms ready, %.1f ms in the frame, %u KiB",
@@ -445,7 +451,7 @@ void SetMods(const ModChoice& c, const std::string& path) {
   std::atomic_store(&g_now, std::shared_ptr<const Choice>());
   g_shop.clear(), g_files.clear(), g_texts.clear();  // (the last session's guest memory is gone)
   g_gameplay = g_gameplayObject = 0;
-  ForgetLive(), ForgetChanges(), ForgetCars();
+  ForgetLive(), ForgetChanges(), ForgetCars(), ForgetEffects();
   if (c.overhaul != Overhaul::Off) std::atomic_store(&g_now, Load(c, path, true));
 }
 

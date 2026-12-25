@@ -1,6 +1,7 @@
 // The launcher's profiles: each is a player of its own, as a gamertag is on the
 // console, with its alias and careers in a folder of <root>/save:
 //   save/<name>/profile           its name and xuid, and when it was played
+//   save/<name>/settings.json     its own settings (the app's: PSSettings, src/app/Shared.h)
 //   save/<name>/NFS_UNDERCOVER...   what the game writes (docs/SAVES.md)
 //   save/active.txt               the folder of the active one
 // Not while the game runs, all of it but the reading.
@@ -21,6 +22,8 @@ struct Profile {
   std::string folder;  // its folder's name, which names it in the calls below
   std::string dir;     // the whole path, for ReadSaveSummary
 };
+
+constexpr char kProfileSettings[] = "settings.json";  // (goes along in a zip)
 
 // Its `profile` file, or `profile.txt` as it was called before 0.1.0 b3. Not a save.
 bool IsProfileInfo(const std::string& fileName);
@@ -50,7 +53,7 @@ void AppendPlaySession(const Profile& p, int64_t startUnix, int64_t seconds);  /
 
 // `out`: the new one (may be null). It doesn't become the active one by itself.
 bool CreateProfile(const std::string& saveDir, const std::string& name, Profile* out, std::string* err);
-// With its alias and careers.
+// With its alias, careers and settings.
 bool DeleteProfile(const std::string& saveDir, const std::string& folder, std::string* err);
 
 bool ExportProfilesZip(const std::vector<Profile>& which, const std::string& zipPath, std::string* err);

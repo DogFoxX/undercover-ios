@@ -78,6 +78,8 @@ Not everything of the PC mods is there: what their PC plugins do is only in wher
 
 - **MW Physics**, by gaycoderprincess: your car drives as in Need for Speed Most Wanted (2005), and rivals and the police
   too if you like. It takes the place of an overhaul's handling. Cars it has no data for keep the game's own.
+- **ProStreet handling**: your car, rivals and the police drive as in Need for Speed ProStreet. With its
+  cameras, its ABS, stability and traction control, and with Noob's Handling by NoobSolid26, Sharp Driving by Silver Racer, the Steering Input Fix by Jammygamer and the Centered Hood Cam by ArdaCsknn as options. For the game's own and the DLC's cars, not together with an overhaul. Only in an app that was built with your own copy of ProStreet.
 - **HD UI**, by Gxbbykko: sharper menus, HUD, icons and fonts, with Xbox or PlayStation button icons. Needs an A17 Pro chip
   or newer. Together with an overhaul, some of the pictures don't fit in the game's memory and stay the game's own.
 - **Music in Free Roam**: the races' songs while you drive around, with a card that names most of them.
@@ -95,6 +97,10 @@ code, and to [FFmpeg](https://ffmpeg.org/), whose decoders play its audio and th
 MW Physics is [UndercoverMWPhysics](https://github.com/gaycoderprincess/UndercoverMWPhysics) by gaycoderprincess
 ([its page](https://nfsmods.xyz/mod/7339)), built on Brawltendo's and dbalatoni13's work. Its code here, changed for this
 port, is under the Mozilla Public License 2.0: see [src/runtime/mw](src/runtime/mw/README.md).
+
+The ProStreet handling's Noob's Handling is [NoobSolid26's Handling Overhaul](https://nfsmods.xyz/mod/6557), its Sharp Driving
+[Silver Racer's](https://nfsmods.xyz/mod/2175), its Steering Input Fix [Jammygamer's](https://nfsmods.xyz/mod/7420), its Centered Hood Cam
+[ArdaCsknn's](https://nfsmods.xyz/mod/1127).
 
 HD UI is the [Undercover HD User Interface Package](https://github.com/Gxbbykko/Undercover-HD-User-Interface-Package) by
 Gxbbykko. Project Reformed's city textures are from Retextured Tri-City.

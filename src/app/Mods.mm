@@ -279,11 +279,12 @@ void PSApplyExposedOptions(NSString* iso, BOOL running) {
   if (!o.on.count("CARS")) o.on.erase("PRESETS"), o.on.erase("CHALLENGE");  // (they drive the new cars)
   if (!dlc) o.on.erase("CHALLENGE");
   for (NSArray<NSString*>* c in @[ @[ @"exposedDifficulty", @"difficulty" ], @[ @"exposedTime", @"visualmode" ], @[ @"exposedTuningPage", @"tuning" ],
-                                   @[ @"exposedRoute", @"minimaproutecolor" ], @[ @"exposedNitrousShape", @"nosStyle" ], @[ @"exposedNitrousColour", @"nosColor" ] ])
+                                   @[ @"exposedRoute", @"minimaproutecolor" ], @[ @"exposedNitrousShape", @"nosStyle" ], @[ @"exposedNitrousColour", @"nosColor" ],
+                                   @[ @"exposedNight", @"nightbrightness" ] ])
     o.choice[PSStd(c[1])] = PSStd([st modOption:c[0]]);
   if (o.choice["visualmode"] == "cycle") o.choice["visualmode"] = "day";  // (the clock itself: rt::SetDayCycle)
 
-  std::string key;
+  std::string key = "2 ";  // (raised when the same options make another table)
   for (const std::string& s : o.on) key += s + " ";
   for (const auto& [k, v] : o.choice) key += k + "=" + v + " ";
   if (dlc) key += "dlc=" + PSStd(dlc.lastPathComponent);

@@ -3,14 +3,31 @@
 #import <AVFAudio/AVFAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
 
+#include <algorithm>
+#include <atomic>
+
 #include "../core/log.h"
 #include "../runtime/audio.h"
 
 static AudioUnit g_unit = nullptr;
 
+static std::atomic<bool> g_muted{false};
+
+void PSAudioMute(bool muted) { g_muted = muted; }
+
 static OSStatus Render(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32 frames,
                        AudioBufferList* io) {
-  rt::AudioRead(static_cast<float*>(io->mBuffers[0].mData), frames);
+  float* out = static_cast<float*>(io->mBuffers[0].mData);
+  rt::AudioRead(out, frames);
+  static float gain = 1;  // (only here)
+  const float to = g_muted.load(std::memory_order_relaxed) ? 0 : 1;
+  if (gain == 1 && to == 1) return noErr;
+  const float step = to ? 1.f / 24000 : -1.f / 480;  // in over half a second, out over 10 ms
+  for (UInt32 i = 0; i < frames; i++) {
+    gain = std::min(1.f, std::max(0.f, gain + step));
+    out[i * 2] *= gain;
+    out[i * 2 + 1] *= gain;
+  }
   return noErr;
 }
 
