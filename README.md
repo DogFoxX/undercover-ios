@@ -19,7 +19,7 @@
 > updates and no DLC. You provide them yourself, from your own copy of the game.
 
 > [!WARNING]
-> Early days: the first goal is to get the game running. Best with a controller; it can be driven by touch as well.
+> Early days: the first goal is to get the game running. Best with a controller; it can be played by touch as well.
 
 ## About
 

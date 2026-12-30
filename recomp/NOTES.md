@@ -335,6 +335,29 @@ FEng (`HUD_SingleRace.fng`), used by `touch_drive.cpp`.
 - **Minimap**: its middle at +BC, +C0, which tiles, icons and route go by. The game moves it 120 to the left once itself (`8249B268`, 16:9), so take the place it has now as the base. The group `1603009E` around it is held in place by its script `WIDE`: move the group in it, `157C5B37`. `1722D698` in that is a text parked below the screen: move it back.
 - **Objects**: event marker `2F5A213E`; busted and cooldown bars `BUST_BOARD`. `823FDD18` (package, hash) finds one. +4 next, +10 hash, +18 type, +1C flags (1 hidden, `02400000` work out again), +2C data (+1C x, +20 y), +54 script (+30 its name), +64 first child.
 
+## The menus' movies (`apt_screens.cpp`, `touch_menu.cpp`)
+
+The menus, map and results are EA's Apt (Flash-like) movies, `_level0.OVERLAY_<n>`; places in 1280x720.
+
+- **Pieces**: `a = [832ABB54]`, `[a+24]`, `[+32]`, `[+0]` the first. +8 name (its text 8 further), +24 next, +28 parent, +32 character: `[ch+8] >> 26` its kind (1 shape, 2 text, 4 button, 5 sprite, 9 movie), `[ch+28]` a sprite's first piece, `[ch+4]` how it is drawn: +8 matrix (none: `8329D7D4`), +12 colour (+4 opacity), +28 top bit: shown, +44 a text's string (`~KEY` or `^text`). `82B12E68` (piece, `[8329D7D0]`, matrix, out) gives its box.
+- **A script's value**: lock `82A05850` (`83778470`, `8207CF5C`), make a string `82B1D9B0`, look it up `82B23480` (`837784D0`, root from `82B1F290`(0), 0, string, 1, 1, 0), to text `82B18640`, free `82B1B670`, unlock (`[83778470+32]` minus 1, `83096BF4`). **Call a function**: `82B20570` (name, result, path, number of arguments, arguments).
+- **Lists** (`mTree`, class `NFS_Tree`): `mnDataY` the entry, `mnOffset` the first that shows, `mnDataRange` how many, `meInputState` 1 = takes input; rows `mLeaf<i>`. `GoUp`, `GoDown` are one step, 67 ms with its animation. By buttons 0.2 s at best: a press while one is under way is lost. `TextList`: `listItem<n>`, `DataY`, `Offset`.
+- **Pictures** (`mPicker`, `ThumbnailPicker`): `mnDataX/Y` the first that shows, `mnSelectionX/Y` the marked one from there, `mbInputEnabled`, `MoveSelectionLeft/Right/Up/Down`, 6 columns and 2 rows, `thumb<row><column>`.
+- **Prompts**: `helpbtn_<button>` beside `helptext_<button>`. Dialogs: `popup_mc`, `button1` to `3`, `_global.Dialog.mCurrentSelection`. Results after a race: `mHelpBox`. Loading: overlay 601. Paint: `mcWheel` turned by the triggers, `colour_selected` moved by the left stick.
+- **Map**: near `[832A9C08]` (its table `82110498`), World View `[832A9C0C]` (`821105A0`). +196 the cursor (+152, +156 place), +216, +220, +224 stick and zoom, +228 the icons (next at +4), +236 the icon under the cursor (0 in the World View), +412 the map: +40, +84 its middle, +48, +92 where that is going, +128 zoom, +136 where that is going. `823E7BD0` moves it, `823E7CD0` zooms, `823EADF8` moves the cursor each frame, `823E9730` whether an icon shows.
+- **Code Entry** (Options) asks the console's keyboard (`XamShowKeyboardUI`), which we answer "cancelled".
+
+## The garage's camera, vinyls and colours (`touch_menu.cpp`)
+
+- **Camera that turns around the car** (mover, table `820EE5B0`, each frame `82337DF0`): garage `[832AA2F0]`+24, Photo Mode `[832AA268]`+112 (its object: +8 the kind of view, +133 on while it can zoom). +208 state (1: moved by hand), +224 tilt
+  (between +232 and +228), +236 turn (+240, +244 its limits), +248 distance, +252 roll, +256 field of view, +280 the height it looks at. Degrees and metres. In the garage turn 26 is the car's right side, 116 its back, 206 its left, 296 its front.
+- **Vinyl screen** `[83778C1C]`: +132 the vinyl, +136 what is done (0 move, 1 scale, 2 rotate, 3 skew), +140 the side the camera is on (`82473668` works it out). Stick: `82473978`, by the table `831B1188`; let go: `82473A78`.
+- **A vinyl**: +36 on while it changes (a quick preview), +38 s16 across the car, +40 s16 along it (back positive), +42 turn, +43, +44 sizes, +45 skew (7 bits), +58 mirrored, +61. `824E8AC8(vinyl, what, steps)` changes one: 0 across, 1 along, 2 turn, 3 skew,
+  5 and 6 the sizes (both at once if it has one). `824E98F0` says what kind it is (+13 of the answer: one size, no skew). Shown by `824DE5F8(832CA3F0, vinyl)` and garage +188 = 1.
+- **Car paint** (`8246D790` each frame): `8246DDC0` the ring's hue, `8246DD20` the shade, kept in `832AB109`, `832AB14C`, `832AB150`; Apply `8246D9C0`. A vinyl's: its movie's `PreviewHue` and `Apply`.
+- **Photo Mode's snapshot** goes to EA Nation, nowhere else.
+- **Calling a movie's function** (`apt::Call`): `82B20570`, its arguments as texts, with their number. A piece is shown by the top bit of its instance's +28.
+
 ## The mixer (`audio.cpp`, `guest_dsp.cpp`)
 
 Works as ProStreet's, instruction for instruction.

@@ -1,9 +1,7 @@
 #pragma once
-// Whether the game is played by touch, and the buttons of the app's own menu pad (src/app/TouchDrive.mm).
+// Whether the game is played by touch. What fingers do in its menus: touch_menu.h; while driving: touch_drive.h.
 //
-// Undercover's screens don't take a tap themselves yet, as ProStreet's do in its port (its touch_ui.cpp gives them to
-// the menu engine's mouse): the pause menu and the map are of another kind. So a small pad with the controller's
-// buttons is there in the menus. The keyboard and Skip Start Screen aren't ported (unported.cpp).
+// The keyboard and Skip Start Screen aren't ported (unported.cpp).
 #include <cstdint>
 #include <string>
 
@@ -11,12 +9,7 @@
 
 namespace rt {
 
-// The menu pad's buttons that are held (kPad bits, input.h, and these two) and its stick (-1 .. 1, up is positive). Any thread. A button
-// let go at once is still held long enough for the game to see it.
-enum : uint32_t { kMenuLeftTrigger = 1u << 16, kMenuRightTrigger = 1u << 17 };
-void SetTouchMenu(uint32_t buttons, float x, float y);
-
-// What the game reads from controller `user`: `pad` with the menu pad's buttons.
+// What the game reads from controller `user`: `pad` with the buttons that fingers press in the menus.
 // Without any controller connected, the first tap connects one of its
 // own, until a real one is there (xam.cpp).
 PadState TouchPad(uint32_t user, const PadState& pad);

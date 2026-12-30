@@ -17,7 +17,7 @@
 #import "PadNav.h"
 #import "Remap.h"
 #import "Shared.h"
-#import "MenuPad.h"
+#import "MenuTouch.h"
 #import "TouchDrive.h"
 
 #include <algorithm>
@@ -2345,7 +2345,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   PSPadNav* _remapPad;           // the controller in Remap Controls over the game (nil: not open)
   NSOperationQueue* _gyroQueue;   // gyro steering's readings (nil: off)
   PSTouchDrive* _touch;           // the touch driving controls (hidden but while the car is driven without a controller)
-  PSMenuPad* _menuPad;            // the controller's buttons for everywhere else in the game, played by touch
+  PSMenuTouch* _menuTouch;        // the fingers on the game's menus and its map
   NSLayoutConstraint* _rollBottom;  // the roll bar's: above Look Back while those show
   PSGyroRollBar* _rollBar;        // the roll over the game (nil: gyro steering off)
   UIInterfaceOrientation _gyroLandscape;
@@ -2399,16 +2399,15 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _metal = [[PSMetalView alloc] initWithFrame:self.view.bounds];
   _metal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _metal.backgroundColor = UIColor.blackColor;
-  // A tap on the game: it is played by touch from then on (what is over the game takes its own).
-  [_metal addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameTapped:)]];
   [self.view addSubview:_metal];
+  _menuTouch = [[PSMenuTouch alloc] initWithFrame:self.view.bounds];
+  _menuTouch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  _menuTouch.userInteractionEnabled = NO;  // (until the game runs)
+  [self.view addSubview:_menuTouch];
   _touch = [[PSTouchDrive alloc] initWithFrame:self.view.bounds];  // (under everything else over the game)
   _touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _touch.dimmedOpacity = kGearDimmed;
   [self.view addSubview:_touch];
-  _menuPad = [[PSMenuPad alloc] initWithFrame:self.view.bounds];
-  _menuPad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  [self.view addSubview:_menuPad];
   _keyboard = [[PSKeyboardOverlay alloc] initWithHost:self.view];
   // Errors and "Quitting…" only: the load screen is the pipeline prebuild's.
   _status = PSBody(@"");
@@ -2422,10 +2421,6 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     [_status.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
     [_status.widthAnchor constraintLessThanOrEqualToAnchor:g.widthAnchor constant:-40],
   ]];
-}
-
-- (void)gameTapped:(UITapGestureRecognizer*)tap {
-  if (_running && !_quitting) rt::NoteTap();
 }
 
 // Load screen (DESIGN.md): the hold-to-quit notice's text and progress bar,
@@ -2524,7 +2519,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _menu.available = NO;
   if (until != rt::Startup::Loading) {  // what is pressed or heard behind it isn't the player's
     [_touch releaseAll];
-    [_menuPad releaseAll];
+    [_menuTouch releaseAll];
     GivePads(PadsTo::App);
     PSAudioMute(true);
   }
@@ -3221,7 +3216,6 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     ApplyDeadzones();
   } else if ([what isEqualToString:@"touch"]) {
     [_touch settingsChanged];
-    [_menuPad settingsChanged];
     ApplyTouchSettings();
   } else if ([what isEqualToString:@"gyroTune"]) {
     [self tuneGyro];
@@ -3263,7 +3257,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (!_running || _quitting || self.presentedViewController) return;
   rt::HoldRacePaused(true);
   [_touch releaseAll];
-  [_menuPad releaseAll];
+  [_menuTouch releaseAll];
   GivePads(PadsTo::App);
   PSSheet* sheet = PSRemapSheet();
   __weak PSGame* weakSelf = self;
@@ -3346,7 +3340,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
   if (_running && !_quitting) {
     [_touch tick];
-    [_menuPad tick:rt::PlayedByTouch() && !_touch.shown && !_startMessage];
+    _menuTouch.userInteractionEnabled = YES;
+    [_menuTouch tick:!_touch.shown && !_startMessage];
     [_menu placeGear:_touch.gearCenter size:_touch.gearSize];
     _touch.dimmed = _menu.dimmed;  // (Pause, Change View and Reset Car, with the gear)
     if (_rollBar) {
@@ -3441,7 +3436,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (_paused || _quitting) return;
   _paused = YES;
   [_touch releaseAll];
-  [_menuPad releaseAll];
+  [_menuTouch releaseAll];
   PS_LOG("game", "app leaving the foreground: pausing the game");
   // (while still booting there may be no GPU thread to wait for yet: it holds
   // as soon as it starts)
@@ -3596,8 +3591,9 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _quitting = YES;
   [_keyboard close];
   [_touch releaseAll];
-  [_menuPad releaseAll];
-  _touch.hidden = _menuPad.hidden = YES;
+  [_menuTouch releaseAll];
+  _touch.hidden = YES;
+  _menuTouch.userInteractionEnabled = NO;
   [_link invalidate];
   _link = nil;
   [_overlay stop];

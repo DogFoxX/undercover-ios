@@ -48,6 +48,8 @@ void SetAspectFill(double screenAspect) {
   PS_LOG("aspect", s < 1 ? "fill: screen %.3f:1, the game's 3D views %.1f%% wider" : "16:9 (screen %.3f:1)", screenAspect, (1 / s - 1) * 100);
 }
 
+double AspectSqueeze() { return g_squeeze.load(std::memory_order_relaxed); }
+
 bool AspectFrameDone() {
 #ifndef __APPLE__
   static const char* next = getenv("PS_ASPECT_DUMP");

@@ -16,7 +16,7 @@
 
 namespace rt {
 
-// Touch on the game's own screens (touch_ui.h): the menu pad instead.
+// A text field over the game's on-screen keyboard (touch_ui.h): Undercover has none of its own, it asks the console's.
 GameKeyboard KeyboardState() { return {}; }
 void KeyboardDone(const std::string&) {}
 void KeyboardCancel() {}

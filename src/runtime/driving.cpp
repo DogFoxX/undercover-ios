@@ -17,6 +17,7 @@
 #include "gyro.h"
 #include "rt.h"
 #include "startup.h"
+#include "touch_menu.h"
 
 namespace rt {
 namespace {
@@ -112,6 +113,7 @@ PPC_FUNC(sub_824C72C0) {
   g_driving = hud && !menu && Ld32(kScene) == 0;
   if (menu) NoteScreenWaits();
   PauseIfHeld();
+  TouchMenuFrame();
 #ifndef __APPLE__
   Desktop(engine);
 #endif

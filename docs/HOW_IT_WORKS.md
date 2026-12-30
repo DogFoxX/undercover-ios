@@ -183,6 +183,11 @@ The overhauls are mods for the PC game. The app has none of their files: it take
 - **Touch driving controls** (`touch_drive.cpp`, `src/app/TouchDrive.mm`): the app draws the buttons and a speedometer
   and presses the controller's buttons for them. The game's HUD is told not to show its dial, and its minimap and the
   markers at the bottom are moved out of the way.
+- **Touch in the menus** (`touch_menu.cpp`, `apt_screens.cpp`, `src/app/MenuTouch.mm`): the app only passes on where the
+  fingers are. The game's menus are Flash-like movies; once a finger does something, the pieces on the screen and the
+  scripts' variables are read, so what is touched is what the game shows. Mostly it ends as a controller's button; lists and pictures
+  go by the menu's own step functions. The map, the camera around the car, a vinyl that is edited and the paint's colours
+  are set to where the finger is, in the game's own values.
 - **Gyro steering** (`gyro.cpp`, `src/app/Gyro.mm`): added to the stick as the game reads it, with the
   game's own stick deadzone taken out of it. The driving camera can roll with the phone and look into corners.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
@@ -190,5 +195,6 @@ The overhauls are mods for the PC game. The app has none of their files: it take
 ## Not done yet
 
 The app and runtime come from the [ProStreet port](https://github.com/DogFoxX/prostreet-ios). What
-that one does with hooks in ProStreet's own routines has to be found again in Undercover: taps on
-the game's own menus (a small pad with a controller's buttons is on the screen there instead).
+that one does with hooks in ProStreet's own routines has to be found again in Undercover: skipping the
+Start screen, and 30 fps in the menus.
+`src/runtime/unported.cpp` stands in for them, and the launcher doesn't show their settings.

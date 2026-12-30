@@ -16,6 +16,8 @@ namespace rt {
 void SetAspectFill(double screenAspect);
 // VdSwap: whether the frame being handed over is to be stretched to the screen.
 bool AspectFrameDone();
+// 16:9 / the picture's shape: what the game draws is that much narrower in its frame (1: off).
+double AspectSqueeze();
 
 constexpr uint32_t kSwapFillMagic = 0x46494C4C;  // 'FILL' in the swap packet (gpu.cpp)
 
