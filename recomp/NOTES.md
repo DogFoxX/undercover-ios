@@ -335,6 +335,19 @@ FEng (`HUD_SingleRace.fng`), used by `touch_drive.cpp`.
 - **Minimap**: its middle at +BC, +C0, which tiles, icons and route go by. The game moves it 120 to the left once itself (`8249B268`, 16:9), so take the place it has now as the base. The group `1603009E` around it is held in place by its script `WIDE`: move the group in it, `157C5B37`. `1722D698` in that is a text parked below the screen: move it back.
 - **Objects**: event marker `2F5A213E`; busted and cooldown bars `BUST_BOARD`. `823FDD18` (package, hash) finds one. +4 next, +10 hash, +18 type, +1C flags (1 hidden, `02400000` work out again), +2C data (+1C x, +20 y), +54 script (+30 its name), +64 first child.
 
+## The mixer (`audio.cpp`, `guest_dsp.cpp`)
+
+Works as ProStreet's, instruction for instruction.
+
+- **Thread** "RWAudioCore Dac": entry `829B5888`, loop `829B5620`, one buffer mixed by `829B54C0`. Two buffers of 6144 bytes. In its object: +12356 which is played, +12360 which is filled, +12364 the event it waits for, +64 the voice; the states at (index + 3136) * 4: 0 free, 1 full, 2 handed over; XAudio buffers of 88 bytes at +12368.
+- **Hand-over** `82FB0A90` (from the loop), **played** `829B5960`: these two say how many frames the mixer is ahead.
+- **Heaviest routines**, done natively, each equal to the bit: `8297F6E8` filter of four, `8298B680` biquad, `8297FEE8` one pole, `8298B928` resampler, `82982948` gain, `8298C580` mix and add, `82E4F208` memcpy. Constants: `8216C7F4` (1e-18), `8216C844` (about 1/65536).
+
+## Steering and the driving camera (`gyro.cpp`)
+
+- **Input map** `82619090` (map, device; the controller's number at device +24): a list at map +274, an entry at node +8: +0 kind (0 a ramp), +4 lower deadzone, +8 upper, +C action, +10 axis (0 left stick left, 1 right). The ramp is `821E1408`. While driving the menus' and the debug camera's actions are in it too, on the same axes with 0.4 and 0.3: go by the action (1 `GAMEACTION_STEERLEFT`, 2 `STEERRIGHT`; names at `831ADD88`).
+- **Camera**: both driving cameras give their matrix to `8231B5A8` last: `8232F8E0` (ProStreet's way; back at `823302A8`) and `8232EDF8` (Undercover's; `8232F8CC`). Row vectors, x right, y down, z ahead. r31 the mover: +1C 1 = the first player's, +151 looking back. r26 or r23 is 0 when the camera is fixed to the car. Scenes and the pause menu don't come this way.
+
 ## Finding ProStreet's routines here
 
 The engine is the same with other addresses. D3D's device has the same layout (the fence's address at `+0x2A90`, the last fence issued at `+0x2A9C`, checked in `8292E530`), so has much of the code: compare the two programs' instructions with the addresses and offsets masked out.

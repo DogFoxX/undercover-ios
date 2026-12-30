@@ -342,9 +342,9 @@ void SetHostEfficient() {
 #ifdef __APPLE__
   // Utility QoS: iOS runs it on the efficiency cores, which are nearly idle in a
   // race, for far less power than the performance cores the game's priority 16
-  // would put it on. The mixer is ~12% of a performance core and works up to 6
-  // audio frames (32 ms) ahead of the driver; "device underruns" in the
-  // [audio] log line would show it falling behind.
+  // would put it on. The mixer is ~12% of a performance core. The driver waits
+  // for it while it has frames queued (audio.cpp); "gaps heard" in the [audio]
+  // callbacks log line shows it falling behind.
   pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #else
   SetHostPriority(15);

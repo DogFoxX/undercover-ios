@@ -15,3 +15,6 @@
 - (void)frameRendered:(CFTimeInterval)frameSeconds;  // one call per presented game frame
 - (void)stop;
 @end
+
+// The "Keep holding to ..." box: `text` and under it `bar`, in `color`, for how long it was held.
+UIView* PSHoldNotice(NSString* text, UIColor* color, UIProgressView* bar);

@@ -77,6 +77,11 @@ int LevelOf(UIInterfaceOrientation o) {
   return std::copysign(std::min(1.0, past / (full - dz)), roll);
 }
 
++ (double)cameraRoll:(PSGyroReading)r {
+  const double s = std::clamp((r.upright - 0.25) / 0.25, 0.0, 1.0);  // (0.25, 15 degrees from flat: its last value stays)
+  return r.roll * s * s * (3 - 2 * s);
+}
+
 @end
 
 #pragma mark - Roll overlay

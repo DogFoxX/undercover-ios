@@ -1219,6 +1219,23 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
   return box;
 }
 
+UIView* PSHoldNotice(NSString* text, UIColor* color, UIProgressView* bar) {
+  UILabel* label = [UILabel new];
+  label.text = text;
+  label.textColor = UIColor.whiteColor;
+  label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  label.textAlignment = NSTextAlignmentCenter;
+  bar.progressTintColor = color;
+  bar.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
+  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ label, bar ]];
+  content.axis = UILayoutConstraintAxisVertical;
+  content.spacing = 8;
+  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
+  box.userInteractionEnabled = NO;
+  [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+  return box;
+}
+
 // Menu rows are UIControls: let a vertical drag starting on a row scroll
 // instead of activating it. Leave tracking of the opacity slider to UIKit.
 @interface PSMenuScrollView : UIScrollView
@@ -1864,7 +1881,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
         action:^{ [weak go:@"controller"]; }];
     [self row:@"Touch Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
         action:^{ [weak go:@"touch"]; }];
-    // Not ported yet: Gyro Settings (the page "gyro") goes here.
+    [self row:@"Gyro Settings" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"gyro"]; }];
   } else if ([_page isEqualToString:@"controller"]) {  // (as the launcher's Controller section)
     back(@"Controller", @"controls");
     [self row:@"Remap Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
@@ -1948,6 +1966,20 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
          action:^{
            st.gyroRollOverlay = !st.gyroRollOverlay;
            [st save];
+           [weak build];
+         }];
+      [self row:@"Camera Roll" detail:nil checked:st.gyroCameraRoll checkSlot:YES chevron:nil enabled:YES bold:NO
+         action:^{
+           st.gyroCameraRoll = !st.gyroCameraRoll;
+           [st save];
+           apply(@"gyroTune");
+           [weak build];
+         }];
+      [self row:@"Look Into Corners" detail:nil checked:st.gyroCameraLook checkSlot:YES chevron:nil enabled:YES bold:NO
+         action:^{
+           st.gyroCameraLook = !st.gyroCameraLook;
+           [st save];
+           apply(@"gyroTune");
            [weak build];
          }];
     }
@@ -2622,20 +2654,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
 // with a progress bar for the 3-second hold.
 - (void)showQuitNotice {
   if (_quitNotice) return;
-  UILabel* text = [UILabel new];
-  text.text = @"Keep holding to quit game";
-  text.textColor = UIColor.whiteColor;
-  text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-  text.textAlignment = NSTextAlignmentCenter;
   _quitProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-  _quitProgress.progressTintColor = PS_PRIMARY;
-  _quitProgress.trackTintColor = [UIColor colorWithWhite:1 alpha:0.2];
-  UIStackView* content = [[UIStackView alloc] initWithArrangedSubviews:@[ text, _quitProgress ]];
-  content.axis = UILayoutConstraintAxisVertical;
-  content.spacing = 8;
-  UIView* box = PSMessageBox(content, UIEdgeInsetsMake(10, 16, 12, 16), 1);
-  box.userInteractionEnabled = NO;
-  [box.widthAnchor constraintGreaterThanOrEqualToConstant:240].active = YES;
+  UIView* box = PSHoldNotice(@"Keep holding to quit game", PS_PRIMARY, _quitProgress);
   [_toasts insertArrangedSubview:box atIndex:0];
   _quitNotice = box;
 }
@@ -3379,7 +3399,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
           reading:^(PSGyroReading r) {
             const float steer = float([PSGyro steering:r.roll maxRotation:g_gyroMax.load() deadzone:g_gyroDeadzone.load()]);
             g_gyroShown = steer;
-            rt::SetGyroSteering(true, steer);
+            rt::SetGyroSteering(true, steer, float([PSGyro cameraRoll:r]));
           }];
   // The roll overlay: a line at the bottom middle, under the menu's gear; shown by tick: in a race.
   _rollBar = [PSGyroRollBar new];
@@ -3393,11 +3413,13 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     [_rollBar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor multiplier:0.3],
     _rollBottom,
   ]];
-  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %.1f, roll overlay %s", (long)st.gyroMaxRotation,
-         st.gyroDeadzone, st.gyroRollOverlay ? "on" : "off");
+  PS_LOG("gyro", "steering on: max rotation %ld, deadzone %.1f, roll overlay %s, camera roll %s, look into corners %s",
+         (long)st.gyroMaxRotation, st.gyroDeadzone, st.gyroRollOverlay ? "on" : "off", st.gyroCameraRoll ? "on" : "off",
+         st.gyroCameraLook ? "on" : "off");
 }
 
-- (void)tuneGyro {  // Max. Rotation and Deadzone, from the settings
+- (void)tuneGyro {  // Max. Rotation, Deadzone and the camera, from the settings
+  rt::SetGyroCamera(PSSettings.shared.gyroCameraRoll, PSSettings.shared.gyroCameraLook);
   g_gyroMax = float(PSSettings.shared.gyroMaxRotation);
   g_gyroDeadzone = float(PSSettings.shared.gyroDeadzone);
 }

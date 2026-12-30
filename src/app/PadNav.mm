@@ -536,6 +536,9 @@ CGRect Outline(UIView* v, UIView* __strong* on, CGFloat* radius) {
   CFTimeInterval _repeatAt;
   unsigned _hold;         // LB or RB, while it is kept down, and when it presses again
   CFTimeInterval _holdAt;
+  BOOL _holdingB;         // for holdB
+  double _heldB;
+  CFTimeInterval _heldBAt;
 
   __weak UIView* _scope;  // what it moves about in
   __weak UIView* _focus;  // the control with the outline
@@ -601,10 +604,17 @@ CGRect Outline(UIView* v, UIView* __strong* on, CGFloat* radius) {
   } else {
     [_link invalidate];
     _link = nil;
+    [self letGoOfB];
     [_ring removeFromSuperview];
     FindButton(_lit, PSPadY).hidden = YES;
     _lit = nil;
   }
+}
+
+- (void)letGoOfB {
+  if (!_holdingB) return;
+  _holdingB = NO;
+  if (_holdB) _holdB(-1);
 }
 
 - (void)tick {
@@ -632,6 +642,16 @@ CGRect Outline(UIView* v, UIView* __strong* on, CGFloat* radius) {
 
   UIViewController* front = _root;
   while (front.presentedViewController) front = front.presentedViewController;
+  if (_holdingB) {
+    if (_blocked || front != _root || !(keys & Bit(PSPadB))) {
+      [self letGoOfB];
+    } else {  // (nothing else does anything meanwhile)
+      _heldB += std::min(now - _heldBAt, 0.1);  // (the time away from the app doesn't count)
+      _heldBAt = now;
+      _holdB(_heldB);
+      return;
+    }
+  }
   if (_blocked || front.isBeingPresented || front.isBeingDismissed || [front conformsToProtocol:@protocol(PSPadOwnInput)]) {
     [_ring removeFromSuperview];
     return;
@@ -673,8 +693,15 @@ CGRect Outline(UIView* v, UIView* __strong* on, CGFloat* radius) {
     [typing resignFirstResponder];
     if (move) [self move:dir];
   } else if (down & Bit(PSPadB)) {
-    if (menu) [menu close];
-    else [self press:FindKey(scope, PSPadB)];
+    if (menu) {
+      [menu close];
+    } else if (front == _root && _holdB) {
+      _holdingB = YES;
+      _heldB = 0;
+      _heldBAt = now;
+    } else {
+      [self press:FindKey(scope, PSPadB)];
+    }
   } else if (down & Bit(PSPadA)) {
     UIView* at = _focus;
     [self press:at.padCard ? FindButton(at, PSPadA) : at];

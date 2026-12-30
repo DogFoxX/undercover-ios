@@ -2,6 +2,7 @@
 
 #import "Mods.h"
 
+#import "LiveContainer.h"
 #import "PadNav.h"
 
 #import <Metal/Metal.h>
@@ -129,6 +130,7 @@ void PSLogStart(BOOL gameSession) {
          PSStd(pi.operatingSystemVersionString).c_str(), PSStd(PSFormatBytes(pi.physicalMemory)).c_str(),
          (unsigned long)pi.activeProcessorCount);
   PS_LOG("app", "root: %s", PSStd(PSRoot()).c_str());
+  PS_LOG("app", "run from LiveContainer: %s", PSInLiveContainer() ? "yes" : "no");
 }
 std::string PSStd(NSString* s) { return s ? std::string(s.fileSystemRepresentation) : std::string(); }
 NSString* PSNS(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()] ?: @""; }
@@ -433,6 +435,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   if ([d[@"gyroDeadzone"] isKindOfClass:NSNumber.class])
     self.gyroDeadzone = std::clamp(round([d[@"gyroDeadzone"] doubleValue] * 10) / 10, 0.0, 2.0);
   if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) self.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
+  if ([d[@"gyroCameraRoll"] isKindOfClass:NSNumber.class]) self.gyroCameraRoll = [d[@"gyroCameraRoll"] boolValue];
+  if ([d[@"gyroCameraLook"] isKindOfClass:NSNumber.class]) self.gyroCameraLook = [d[@"gyroCameraLook"] boolValue];
   if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) self.touchSteering = d[@"touchSteering"];
   if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) self.phoneVibration = [d[@"phoneVibration"] boolValue];
   if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
@@ -523,6 +527,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
   self.gyroMaxRotation = 45;
   self.gyroDeadzone = 0.2;
   self.gyroRollOverlay = YES;
+  self.gyroCameraRoll = NO;
+  self.gyroCameraLook = NO;
   self.touchSteering = @"buttons";
   self.phoneVibration = YES;
   self.touchOpacity = 75;
@@ -607,6 +613,8 @@ static NSDictionary* TouchScales(NSDictionary* saved) {
     @"gyroMaxRotation" : @(self.gyroMaxRotation),
     @"gyroDeadzone" : @(self.gyroDeadzone),
     @"gyroRollOverlay" : @(self.gyroRollOverlay),
+    @"gyroCameraRoll" : @(self.gyroCameraRoll),
+    @"gyroCameraLook" : @(self.gyroCameraLook),
     @"touchSteering" : self.touchSteering,
     @"phoneVibration" : @(self.phoneVibration),
     @"touchOpacity" : @(self.touchOpacity),

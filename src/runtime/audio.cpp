@@ -38,7 +38,7 @@ using namespace rt;
 namespace {
 constexpr uint32_t kFrameSamples = 256;
 constexpr uint32_t kRingFrames = 64;  // stereo frames of 256 samples
-constexpr uint32_t kLeadFrames = 6;   // frames queued ahead of the device (32 ms)
+constexpr uint32_t kLeadFrames = 8;   // frames queued ahead of the device (43 ms)
 
 struct Client {
   uint32_t callback = 0, arg = 0;
@@ -58,6 +58,34 @@ std::condition_variable g_tickCv;
 FILE* g_wav = nullptr;
 uint32_t g_wavBytes = 0;
 
+// The game's mixer hands its sound to XAudio in two buffers of one frame each
+// (sub_829B5620), and XAudio plays silence when neither is full: "device
+// underruns" doesn't see that, as a frame is submitted all the same. So when
+// the mixer is late the driver waits for it, as long as there are frames
+// queued ahead of the device (from ProStreet's port, 0.1.3-20).
+std::atomic<int> g_mixQueued{0};       // buffers handed over and not yet played
+std::atomic<bool> g_mixLive{false};    // the mixer runs: it handed one over lately
+std::atomic<bool> g_mixAwaited{false};
+std::atomic<uint32_t> g_mixPending{0};  // frames played without one, since the last
+std::atomic<uint32_t> g_mixGaps{0}, g_mixMissed{0};  // since the last log line
+constexpr int64_t kMinLead = 3;        // no longer waited for with fewer frames queued
+
+void MixerGave() {
+  g_mixQueued++;
+  if (uint32_t missed = g_mixPending.exchange(0); missed && missed < 188) {  // (a second or more: it was stopped)
+    g_mixGaps++;
+    g_mixMissed += missed;
+  }
+  g_mixLive = true;
+  if (g_mixAwaited) {
+    std::lock_guard<std::mutex> l(g_tickMu);
+    g_tickCv.notify_all();
+  }
+}
+void MixerTaken() {
+  if (g_mixQueued > 0) g_mixQueued--;
+}
+
 void WavHeader(FILE* f, uint32_t dataBytes) {
   auto u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
   auto u16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
@@ -74,6 +102,8 @@ struct CallbackStats {
   uint32_t count = 0, bursts = 0;
   double minMs = 1e9, maxMs = 0;
   int64_t leadSum = 0;
+  uint32_t waits = 0;  // for the game's mixer
+  double waitMs = 0;   // the longest
   std::chrono::steady_clock::time_point last, report = std::chrono::steady_clock::now();
   void Add(int64_t lead) {
     auto now = std::chrono::steady_clock::now();
@@ -88,9 +118,10 @@ struct CallbackStats {
     leadSum += lead;
     if (now - report >= std::chrono::seconds(5)) {
       double s = std::chrono::duration<double>(now - report).count();
-      PS_LOG("audio", "callbacks: %.1f/s, spacing %.2f-%.2f ms, %u back-to-back, lead %.1f frames; device underruns %llu (%.1f ms)",
+      PS_LOG("audio", "callbacks: %.1f/s, spacing %.2f-%.2f ms, %u back-to-back, lead %.1f frames; device underruns %llu (%.1f ms); "
+             "mixer late %u times (at most %.1f ms), %u gaps heard (%u frames)",
              count / s, minMs, maxMs, bursts, double(leadSum) / count, (unsigned long long)g_underrunEvents.exchange(0),
-             g_underrunSamples.exchange(0) / 48.0);
+             g_underrunSamples.exchange(0) / 48.0, waits, waitMs, g_mixGaps.exchange(0), g_mixMissed.exchange(0));
       *this = CallbackStats{};
       last = now;
     }
@@ -133,16 +164,32 @@ void DriverThread(int index) {
         next = clock::now() + period * 21 / 20;
         continue;
       }
-      if (lead < 3) {
+      if (lead < kMinLead) {
         next = clock::now() + period;  // about to underrun: fill now
       } else {
         auto step = period;
         if (lead > int64_t(kLeadFrames)) step = period * 21 / 20;
+        else if (lead <= int64_t(kLeadFrames) / 2) step = period * 4 / 5;  // after waiting for the mixer
         else if (lead < int64_t(kLeadFrames)) step = period * 19 / 20;
         if (StopWaitUntil(next)) break;
         next += step;
         if (next < clock::now() - period * 4) next = clock::now();  // overslept: don't burst to catch up
       }
+      if (g_mixLive && g_mixQueued <= 0 && lead >= kMinLead) {
+        const auto from = clock::now();
+        {
+          std::unique_lock<std::mutex> l(g_tickMu);
+          g_mixAwaited = true;
+          g_tickCv.wait_for(l, period * kLeadFrames, [&] {
+            return g_mixQueued > 0 || int64_t(issued) - int64_t(g_readSample / kFrameSamples) < kMinLead || !g_device ||
+                   !g_clients[index].active || Stopping();
+          });
+          g_mixAwaited = false;
+        }
+        stats.waits++;
+        stats.waitMs = std::max(stats.waitMs, std::chrono::duration<double, std::milli>(clock::now() - from).count());
+      }
+      if (g_mixLive && g_mixQueued <= 0 && ++g_mixPending >= 8) g_mixLive = false;  // stopped: don't wait for it
       issued++;
     } else {
       synced = false;
@@ -280,6 +327,20 @@ GUEST_IMPORT(XAudioGetVoiceCategoryVolumeChangeMask) {
 }
 GUEST_IMPORT(XAudioQueryDriverPerformance) { RT_RETURN(STATUS_SUCCESS); }
 
+// The mixer (sub_829B5620) hands a full buffer to its XAudio voice, and is told
+// when one has been played.
+PPC_FUNC_IMPL(__imp__sub_82FB0A90);
+PPC_FUNC(sub_82FB0A90) {
+  const uint32_t from = uint32_t(ctx.lr);
+  __imp__sub_82FB0A90(ctx, base);
+  if (from >= 0x829B5620 && from < 0x829B5888) MixerGave();
+}
+PPC_FUNC_IMPL(__imp__sub_829B5960);
+PPC_FUNC(sub_829B5960) {
+  MixerTaken();  // (first: the game's own part wakes the mixer)
+  __imp__sub_829B5960(ctx, base);
+}
+
 // ---- XMA ----
 // Contexts are the 64-byte hardware structures (XMA_CONTEXT_DATA, big-endian
 // dwords, bitfields from bit 0 up as in Xenia's xma_context.h). A decoder
@@ -307,27 +368,48 @@ void XSet(uint32_t c, XmaField f, uint32_t v) {
   St32(a, (Ld32(a) & ~m) | ((v << f.shift) & m));
 }
 
-// g_xmaMu guards the context and decoder maps (briefly); each context's
+// g_xmaMu guards the map of contexts and the spare decoders (briefly); each context's
 // registers and decoder are guarded by its stripe lock, so a game call on one
 // context never waits for the decoder's work on the others. Order: stripe
 // lock, then g_xmaMu.
 std::mutex g_xmaMu;
 std::mutex g_xmaStripes[64];
 std::mutex& Stripe(uint32_t c) { return g_xmaStripes[((c >> 6) ^ (c >> 12)) & 63]; }
-std::unordered_map<uint32_t, bool> g_xma;  // context -> enabled
+struct XmaDecoder;
+struct XmaSlot {
+  uint32_t c = 0;
+  std::atomic<bool> enabled{false};
+  bool released = false;
+  std::unique_ptr<XmaDecoder> dec;  // with the context's stripe lock
+  // What the registers were when there was nothing to do for it: until one of
+  // them changes there still isn't, and the decoder thread passes it by without
+  // a lock or a lookup (from ProStreet's port, 0.1.3-20: for most of the 256, on
+  // ~2200 passes a second).
+  std::atomic<bool> parked{false};
+  uint32_t seen[5] = {};  // the decoder thread's own
+};
+constexpr uint32_t kSeen[5] = {0, 4, 8, 16, 36};  // valid flags and write offset, output valid, read offset, current buffer, output read
+std::unordered_map<uint32_t, std::unique_ptr<XmaSlot>> g_xma;  // kept until AudioReset, also those released
+std::atomic<uint32_t> g_xmaListed{0};                          // changes when one is added
+XmaSlot* Slot(uint32_t c) {
+  std::lock_guard<std::mutex> l(g_xmaMu);
+  auto& s = g_xma[c];
+  if (!s) {
+    s = std::make_unique<XmaSlot>();
+    s->c = c;
+    g_xmaListed++;
+  }
+  return s.get();
+}
 // Wakes the decoder: the hardware refills as soon as the game frees output
 // space or queues input, not on a timer.
 std::mutex g_xmaWakeMu;
 std::condition_variable g_xmaWakeCv;
 bool g_xmaWake = false;
-bool XmaEnabled(uint32_t c) {
-  std::lock_guard<std::mutex> l(g_xmaMu);
-  auto it = g_xma.find(c);
-  return it != g_xma.end() && it->second;
-}
 void XmaWake() {
   {
     std::lock_guard<std::mutex> l(g_xmaWakeMu);
+    if (g_xmaWake) return;  // told already, and not yet looked
     g_xmaWake = true;
   }
   g_xmaWakeCv.notify_one();
@@ -363,12 +445,7 @@ struct XmaDecoder {
     av_frame_free(&frame);
   }
 };
-std::unordered_map<uint32_t, std::unique_ptr<XmaDecoder>> g_xmaDec;
 std::atomic<uint64_t> g_xmaDecFreed{0};
-size_t DecoderCount() {
-  std::lock_guard<std::mutex> m(g_xmaMu);
-  return g_xmaDec.size();
-}
 
 // ffmpeg's XMA2 decoder was sized for 8 streams of 8 channels: ~5.6 MiB each
 // (3.6 MiB of state, 16 sample buffers of 128 KiB) whatever the sound; now for
@@ -381,10 +458,11 @@ size_t DecoderCount() {
 // to kSpareDecoders that are done with are kept for the next sounds.
 constexpr size_t kSpareDecoders = 32;
 std::vector<std::unique_ptr<XmaDecoder>> g_xmaSpare;  // with g_xmaMu held
-void Retire(std::unique_ptr<XmaDecoder> d) {  // with g_xmaMu held
+void Retire(std::unique_ptr<XmaDecoder> d) {
   if (!d || !d->ctx) return;
   avcodec_flush_buffers(d->ctx);
   d->pcm = {};
+  std::lock_guard<std::mutex> l(g_xmaMu);
   if (g_xmaSpare.size() >= kSpareDecoders) g_xmaSpare.erase(g_xmaSpare.begin());  // the oldest
   g_xmaSpare.push_back(std::move(d));
 }
@@ -413,39 +491,25 @@ bool KeepDecoders() {  // PS_XMA_KEEP: the way to b3 (desktop comparisons)
   return keep;
 }
 
-void FreeIdleDecoders() {
+void FreeIdleDecoders(const std::vector<XmaSlot*>& slots) {
   if (KeepDecoders()) return;
   auto now = std::chrono::steady_clock::now();
-  std::vector<uint32_t> idle;
-  {
-    std::lock_guard<std::mutex> m(g_xmaMu);
-    for (auto& [c, d] : g_xmaDec)
-      if (!d || now - d->used > std::chrono::seconds(5)) idle.push_back(c);
-  }
-  for (uint32_t c : idle) {
-    std::lock_guard<std::mutex> l(Stripe(c));
-    std::lock_guard<std::mutex> m(g_xmaMu);
-    auto it = g_xmaDec.find(c);
-    if (it == g_xmaDec.end()) continue;
-    XmaDecoder* d = it->second.get();
-    if (d && (now - d->used <= std::chrono::seconds(5) || d->pcm.size() - d->pcmPos >= kXmaFrame * d->channels)) continue;
-    if (d && g_xma.count(c) && (XGet(c, kIn0Valid) || XGet(c, kIn1Valid))) continue;  // input waiting: a paused sound
-    Retire(std::move(it->second));
-    g_xmaDec.erase(it);
+  for (XmaSlot* s : slots) {
+    std::lock_guard<std::mutex> l(Stripe(s->c));
+    XmaDecoder* d = s->dec.get();
+    if (!d || now - d->used <= std::chrono::seconds(5) || d->pcm.size() - d->pcmPos >= kXmaFrame * d->channels) continue;
+    if (!s->released && (XGet(s->c, kIn0Valid) || XGet(s->c, kIn1Valid))) continue;  // input waiting: a paused sound
+    Retire(std::move(s->dec));
     g_xmaDecFreed++;
   }
 }
 
-XmaDecoder* Decoder(uint32_t c) {  // with Stripe(c) held
+XmaDecoder* Decoder(XmaSlot* s) {  // with its stripe lock held
+  const uint32_t c = s->c;
   uint32_t channels = XGet(c, kStereo) ? 2 : 1;
   static const uint32_t kRates[4] = {24000, 32000, 44100, 48000};
   uint32_t rate = kRates[XGet(c, kSampleRate)];
-  std::unique_ptr<XmaDecoder>* slot;
-  {
-    std::lock_guard<std::mutex> l(g_xmaMu);
-    slot = &g_xmaDec[c];  // unordered_map nodes are stable
-  }
-  auto& d = *slot;
+  auto& d = s->dec;
   if (d && d->channels == channels && d->rate == rate) return d.get();
   if (auto spare = TakeSpare(channels, rate)) {
     d = std::move(spare);
@@ -508,15 +572,21 @@ bool XmaFeed(uint32_t c, XmaDecoder* d) {
           d->drop -= uint32_t(skipped);
           size_t base = d->pcm.size();
           d->pcm.resize(base + size_t(n) * d->channels, 0);
+          int peak = 0;
           for (int k = 0; k < ch; k++) {
             const float* src = reinterpret_cast<const float*>(d->frame->extended_data[k]) + skipped;
-            for (int i = 0; i < n; i++)
-            {
-              int16_t v = int16_t(std::lround(std::clamp(src[i], -1.f, 1.f) * 32767.f));
-              d->pcm[base + size_t(i) * d->channels + k] = v;
-              if (std::abs(int(v)) > g_xmaPeak.load(std::memory_order_relaxed)) g_xmaPeak = std::abs(int(v));
+            int16_t* dst = d->pcm.data() + base + k;
+            const size_t step = d->channels;
+            for (int i = 0; i < n; i++) {  // rounded as lround does, in a form the compiler can do four at a time
+              const float x = std::min(std::max(src[i], -1.f), 1.f) * 32767.f;
+              const int whole = int(x);
+              const float rest = x - float(whole);
+              const int v = whole + (rest >= 0.5f) - (rest <= -0.5f);
+              dst[size_t(i) * step] = int16_t(v);
+              peak = std::max(peak, v < 0 ? -v : v);
             }
           }
+          if (peak > g_xmaPeak.load(std::memory_order_relaxed)) g_xmaPeak = peak;
           av_frame_unref(d->frame);
         }
       }
@@ -563,7 +633,9 @@ bool XmaEnd(XmaDecoder* d) {
   return true;
 }
 
-void XmaStep(uint32_t c) {
+// False when there is nothing more to do for it until its registers change.
+bool XmaStep(XmaSlot* s) {
+  const uint32_t c = s->c;
   // Once: this runs for every context (256 in a race) on every pass, and the
   // lookups were most of this thread's work (0.0.9 b4).
   static const bool debug = getenv("PS_XMA_DEBUG") != nullptr;
@@ -571,18 +643,11 @@ void XmaStep(uint32_t c) {
   if (debug && (Ld32(c) & 0x300000) && dbg++ < 20)
     PS_LOG("audio", "XMA step %08X: d0 %08X d1 %08X d4 %08X d9 %08X", c, Ld32(c), Ld32(c + 4), Ld32(c + 16), Ld32(c + 36));
   uint32_t outBlocks = XGet(c, kOutBlocks);
-  if (!XGet(c, kOutValid) || !outBlocks) return;
-  {  // no decoder (freed, or never made) and nothing to decode: don't make one yet
-    bool have;
-    {
-      std::lock_guard<std::mutex> m(g_xmaMu);
-      auto it = g_xmaDec.find(c);
-      have = it != g_xmaDec.end() && it->second;
-    }
-    if (!have && !KeepDecoders() && !XGet(c, kIn0Valid) && !XGet(c, kIn1Valid)) return;
-  }
-  XmaDecoder* d = Decoder(c);
-  if (!d) return;
+  if (!XGet(c, kOutValid) || !outBlocks) return false;
+  // No decoder (freed, or never made) and nothing to decode: don't make one yet.
+  if (!s->dec && !KeepDecoders() && !XGet(c, kIn0Valid) && !XGet(c, kIn1Valid)) return false;
+  XmaDecoder* d = Decoder(s);
+  if (!d || !d->ctx) return false;
   {  // consumption rate: how fast the game reads this context's output
     uint32_t r = XGet(c, kOutRead);
     if (r != d->lastRead) {
@@ -611,13 +676,13 @@ void XmaStep(uint32_t c) {
   for (int written = 0; written < 4;) {
     uint32_t w = XGet(c, kOutWrite), r = XGet(c, kOutRead);
     uint32_t used = (w + outBlocks - r) % outBlocks;
-    if (outBlocks - used <= frameBlocks) return;  // full (one block kept free, like a ring)
+    if (outBlocks - used <= frameBlocks) return false;  // full (one block kept free, like a ring)
     if (d->pcm.size() - d->pcmPos < frameSamples) {
       if (d->pcmPos) {
         d->pcm.erase(d->pcm.begin(), d->pcm.begin() + ptrdiff_t(d->pcmPos));
         d->pcmPos = 0;
       }
-      if (!XmaFeed(c, d) && !XmaEnd(d)) return;
+      if (!XmaFeed(c, d) && !XmaEnd(d)) return false;
       continue;
     }
     // One frame of big-endian PCM, block by block (the ring wraps per block).
@@ -636,13 +701,15 @@ void XmaStep(uint32_t c) {
     g_xmaFrames++;
     written++;
   }
+  return true;
 }
 
 void XmaThread() {
   AdoptCurrentHostThread("xma decoder");
   SetHostEfficient();  // stands in for the XMA hardware; decodes ahead of the game, so the efficiency cores do
-  std::vector<uint32_t> list;
-  uint64_t passes = 0, looked = 0;  // since the last [audio] XMA line
+  std::vector<XmaSlot*> slots;
+  uint32_t listed = ~0u;
+  uint64_t passes = 0, looked = 0, worked = 0;  // since the last [audio] XMA line
   for (;;) {
     {  // woken by the game's XMA calls; a pass at least every 2 ms regardless
       std::unique_lock<std::mutex> l(g_xmaWakeMu);
@@ -651,28 +718,38 @@ void XmaThread() {
     }
     if (Stopping()) break;
     passes++;
-    list.clear();
-    {
+    if (listed != g_xmaListed) {
       std::lock_guard<std::mutex> l(g_xmaMu);
-      for (auto& [c, enabled] : g_xma)
-        if (enabled) list.push_back(c);
+      listed = g_xmaListed;
+      slots.clear();
+      for (auto& [c, s] : g_xma) slots.push_back(s.get());
     }
-    uint32_t active = uint32_t(list.size());
-    looked += active;
-    for (uint32_t c : list) {
-      std::lock_guard<std::mutex> l(Stripe(c));
-      {
-        std::lock_guard<std::mutex> m(g_xmaMu);
-        auto it = g_xma.find(c);
-        if (it == g_xma.end() || !it->second) continue;  // disabled or released meanwhile
+    uint32_t active = 0;
+    for (XmaSlot* s : slots) {
+      if (!s->enabled.load(std::memory_order_acquire)) continue;
+      active++;
+      if (s->parked.load(std::memory_order_acquire)) {
+        bool same = true;
+        for (int i = 0; i < 5; i++) same = same && Ld32(s->c + kSeen[i]) == s->seen[i];
+        if (same) continue;
       }
-      XmaStep(c);
+      std::lock_guard<std::mutex> l(Stripe(s->c));
+      if (!s->enabled || s->released) continue;  // disabled or released meanwhile
+      worked++;
+      // Parked only after a step that found and left the registers as they were:
+      // whatever the game changes meanwhile differs from `seen`, so isn't missed.
+      // (Nor what a pass on the game's thread writes: that moves the write offset.)
+      for (int i = 0; i < 5; i++) s->seen[i] = Ld32(s->c + kSeen[i]);
+      bool park = !XmaStep(s);
+      for (int i = 0; i < 5; i++) park = park && Ld32(s->c + kSeen[i]) == s->seen[i];
+      s->parked.store(park, std::memory_order_release);
     }
+    looked += active;
     {  // every second: free the decoders of sounds that are over
       static auto lastFree = std::chrono::steady_clock::now();
       if (std::chrono::steady_clock::now() - lastFree >= std::chrono::seconds(1)) {
         lastFree = std::chrono::steady_clock::now();
-        FreeIdleDecoders();
+        FreeIdleDecoders(slots);
       }
     }
     {  // every 10 s: the busiest contexts' consumption rates (diagnostics for the playback speed)
@@ -680,17 +757,22 @@ void XmaThread() {
       double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastRate).count();
       if (secs >= 10) {
         lastRate = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex> m(g_xmaMu);
-        std::vector<std::pair<uint64_t, uint32_t>> busy;
-        for (auto& [ctx, dec] : g_xmaDec)
-          if (dec->consumedBlocks > 200) busy.push_back({dec->consumedBlocks / dec->channels, ctx});
-        std::sort(busy.rbegin(), busy.rend());
-        for (size_t i = 0; i < busy.size() && i < 8; i++) {
-          XmaDecoder* dec = g_xmaDec[busy[i].second].get();
-          PS_LOG("audio", "XMA %08X (%u ch, %u Hz): game consumed %.0f samples/s", busy[i].second, dec->channels,
-                 dec->rate, dec->consumedBlocks * 128.0 / dec->channels / secs);
+        struct Busy {
+          uint64_t blocks;
+          uint32_t c, channels, rate;
+        };
+        std::vector<Busy> busy;
+        for (XmaSlot* s : slots) {
+          std::lock_guard<std::mutex> l(Stripe(s->c));
+          XmaDecoder* dec = s->dec.get();
+          if (!dec) continue;
+          if (dec->consumedBlocks > 200) busy.push_back({dec->consumedBlocks / dec->channels, s->c, dec->channels, dec->rate});
+          dec->consumedBlocks = 0;
         }
-        for (auto& [ctx, dec] : g_xmaDec) dec->consumedBlocks = 0;
+        std::sort(busy.begin(), busy.end(), [](const Busy& a, const Busy& b) { return a.blocks > b.blocks; });
+        for (size_t i = 0; i < busy.size() && i < 8; i++)
+          PS_LOG("audio", "XMA %08X (%u ch, %u Hz): game consumed %.0f samples/s", busy[i].c, busy[i].channels, busy[i].rate,
+                 busy[i].blocks * 128.0 / secs);
       }
     }
     static auto lastLog = std::chrono::steady_clock::now();
@@ -700,17 +782,24 @@ void XmaThread() {
       lastLog = std::chrono::steady_clock::now();
       PS_LOG("audio", "XMA: %u active contexts, %llu packets decoded (%llu new), %llu frames out, peak %.3f; "
              "output found empty %llu times with input waiting, %llu without; %llu initialised, %llu enabled, %llu disabled; "
-             "%zu decoders (%llu freed when their sound was over); %.0f passes a second over %.0f contexts each; "
+             "%zu decoders (%llu freed when their sound was over); %.0f passes a second over %.0f contexts each, "
+             "%.0f of them with something to do; "
              "%llu sounds ended (%llu went on), %llu decoded on the spot for the game",
              active, (unsigned long long)g_xmaPackets.load(), (unsigned long long)(g_xmaPackets - lastPackets),
              (unsigned long long)g_xmaFrames.load(), g_xmaPeak.exchange(0) / 32767.0,
              (unsigned long long)g_xmaDryLate.exchange(0), (unsigned long long)g_xmaDryIdle.exchange(0),
              (unsigned long long)g_xmaInits.exchange(0), (unsigned long long)g_xmaEnables.exchange(0),
-             (unsigned long long)g_xmaDisables.exchange(0), DecoderCount(), (unsigned long long)g_xmaDecFreed.load(),
-             passes / secs, passes ? double(looked) / double(passes) : 0.0, (unsigned long long)g_xmaEnds.exchange(0),
+             (unsigned long long)g_xmaDisables.exchange(0),
+             size_t(std::count_if(slots.begin(), slots.end(), [](XmaSlot* s) {
+               std::lock_guard<std::mutex> l(Stripe(s->c));
+               return s->dec != nullptr;
+             })),
+             (unsigned long long)g_xmaDecFreed.load(),
+             passes / secs, passes ? double(looked) / double(passes) : 0.0,
+             passes ? double(worked) / double(passes) : 0.0, (unsigned long long)g_xmaEnds.exchange(0),
              (unsigned long long)g_xmaEndsEarly.exchange(0), (unsigned long long)g_xmaAtOnce.exchange(0));
       lastPackets = g_xmaPackets;
-      passes = looked = 0;
+      passes = looked = worked = 0;
     }
   }
   ServiceThreadDone();
@@ -725,9 +814,10 @@ GUEST_IMPORT(XMACreateContext) {
   if (!c) PS_LOG("audio", "XMA: context %u could not be allocated", n + 1);
   else if ((n & (n - 1)) == 0 && n >= 64) PS_LOG("audio", "XMA: %u contexts created", n);
   if (c) {
+    XmaSlot* s = Slot(c);
+    std::lock_guard<std::mutex> l(Stripe(c));
     memset(Host(c), 0, 0x40);
-    std::lock_guard<std::mutex> l(g_xmaMu);
-    g_xma[c] = false;
+    s->enabled = s->released = s->parked = false;
   }
   if (!g_xmaThread.exchange(true)) {
     av_log_set_level(AV_LOG_ERROR);
@@ -738,13 +828,11 @@ GUEST_IMPORT(XMACreateContext) {
 }
 GUEST_IMPORT(XMAReleaseContext) {
   {
-    std::lock_guard<std::mutex> s(Stripe(ARG(3)));
-    std::lock_guard<std::mutex> l(g_xmaMu);
-    g_xma.erase(ARG(3));
-    if (auto it = g_xmaDec.find(ARG(3)); it != g_xmaDec.end()) {
-      Retire(std::move(it->second));
-      g_xmaDec.erase(it);
-    }
+    XmaSlot* s = Slot(ARG(3));
+    std::lock_guard<std::mutex> l(Stripe(ARG(3)));
+    s->enabled = false;
+    s->released = true;
+    Retire(std::move(s->dec));
   }
   Free(ARG(3));
   RT_RETURN(0);
@@ -754,8 +842,9 @@ GUEST_IMPORT(XMAInitializeContext) {
   // read offset (bits), out ptr, out blocks, work buffer, subframes, channels-1,
   // sample rate, loop start/end/count/subframes.
   uint32_t c = ARG(3), i = ARG(4);
-  std::lock_guard<std::mutex> s(Stripe(c));
-  std::lock_guard<std::mutex> l(g_xmaMu);
+  XmaSlot* s = Slot(c);
+  std::lock_guard<std::mutex> l(Stripe(c));
+  s->enabled = s->parked = false;
   memset(Host(c), 0, 0x40);
   St32(c + kIn0Ptr * 4, Ld32(i + 0));
   XSet(c, kIn0Count, Ld32(i + 4));
@@ -767,10 +856,7 @@ GUEST_IMPORT(XMAInitializeContext) {
   St32(c + kWorkPtr * 4, Ld32(i + 28));
   XSet(c, kStereo, Ld32(i + 36) ? 1 : 0);
   XSet(c, kSampleRate, Ld32(i + 40));
-  if (auto it = g_xmaDec.find(c); it != g_xmaDec.end()) {  // a fresh stream
-    Retire(std::move(it->second));
-    g_xmaDec.erase(it);
-  }
+  Retire(std::move(s->dec));  // a fresh stream
   g_xmaInits++;
   if (uint32_t loops = Ld32(i + 52)) {
     static int logged = 0;
@@ -778,7 +864,6 @@ GUEST_IMPORT(XMAInitializeContext) {
       PS_LOG("audio", "XMA %08X: loop requested: start %u end %u count %u subframes %u/%u (not emulated)", c, Ld32(i + 44),
              Ld32(i + 48), loops, Ld32(i + 56), Ld32(i + 60));
   }
-  g_xma[c] = false;
   static int logged = 0;
   if (logged++ < 4)
     PS_LOG("audio", "XMA context %08X: %u output blocks, %s, rate code %u", c, Ld32(i + 24),
@@ -786,10 +871,7 @@ GUEST_IMPORT(XMAInitializeContext) {
   RT_RETURN(0);
 }
 GUEST_IMPORT(XMAEnableContext) {
-  {
-    std::lock_guard<std::mutex> l(g_xmaMu);
-    g_xma[ARG(3)] = true;
-  }
+  Slot(ARG(3))->enabled = true;
   g_xmaEnables++;
   XmaWake();
   RT_RETURN(0);
@@ -797,9 +879,9 @@ GUEST_IMPORT(XMAEnableContext) {
 GUEST_IMPORT(XMADisableContext) {
   // (context, wait): the decoder holds the context's lock while it works on
   // it, so after this returns it is idle.
-  std::lock_guard<std::mutex> s(Stripe(ARG(3)));
-  std::lock_guard<std::mutex> l(g_xmaMu);
-  g_xma[ARG(3)] = false;
+  XmaSlot* s = Slot(ARG(3));
+  std::lock_guard<std::mutex> l(Stripe(ARG(3)));
+  s->enabled = false;
   g_xmaDisables++;
   RT_RETURN(0);
 }
@@ -847,12 +929,9 @@ GUEST_IMPORT(XMAIsInputBuffer1Valid) {
 GUEST_IMPORT(XMASetInputBufferReadOffset) {
   // A jump (a seek or a loop) breaks the decoder's continuity across packets.
   XMA_LOCKED(if (XGet(ARG(3), kReadOffset) != ARG(4)) {
-    XmaDecoder* dec = nullptr;
-    {
-      std::lock_guard<std::mutex> m(g_xmaMu);
-      auto it = g_xmaDec.find(ARG(3));
-      if (it != g_xmaDec.end()) dec = it->second.get();
-    }
+    XmaSlot* slot = Slot(ARG(3));
+    slot->parked = false;
+    XmaDecoder* dec = slot->dec.get();
     if (dec && dec->ctx) {
       avcodec_flush_buffers(dec->ctx);
       dec->pcm.clear();
@@ -890,12 +969,13 @@ GUEST_IMPORT(XMAGetOutputBufferWriteOffset) {
   // thread may be at another sound, or asleep, so what is missing is decoded now.
   // (Under half a ring: where a sound loops, up to 895 samples are skipped first.)
   uint32_t v, c = ARG(3);
+  XmaSlot* s = Slot(c);
   {
     std::lock_guard<std::mutex> l(Stripe(c));
     uint32_t blocks = XGet(c, kOutBlocks);
-    if (blocks && (XGet(c, kOutWrite) + blocks - XGet(c, kOutRead)) % blocks < blocks / 2 && XmaEnabled(c)) {
+    if (blocks && (XGet(c, kOutWrite) + blocks - XGet(c, kOutRead)) % blocks < blocks / 2 && s->enabled) {
       uint32_t before = XGet(c, kOutWrite);
-      XmaStep(c);
+      XmaStep(s);
       if (XGet(c, kOutWrite) != before) g_xmaAtOnce++;
     }
     v = XGet(c, kOutWrite);
@@ -914,12 +994,14 @@ void AudioReset() {
   g_writeFrame = 0;
   g_readSample = 0;
   g_underrunSamples = g_underrunEvents = 0;
+  g_mixQueued = 0;
+  g_mixLive = false;
+  g_mixPending = g_mixGaps = g_mixMissed = 0;
   g_xmaDryLate = g_xmaDryIdle = 0;
   g_xmaEnds = g_xmaEndsEarly = g_xmaAtOnce = 0;
   {
     std::lock_guard<std::mutex> l(g_xmaMu);
     g_xma.clear();
-    g_xmaDec.clear();
     g_xmaSpare.clear();
   }
   g_xmaThread = false;

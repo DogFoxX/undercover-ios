@@ -99,7 +99,9 @@ emulation*:
   DLC. Each profile in the launcher appears to the game as its own Xbox profile.
 - **Audio** (`audio.cpp`, `app/Audio.mm`): the game mixes its own sound, as on the
   console. The runtime decodes its XMA streams with FFmpeg and plays the mix through iOS's
-  audio output.
+  audio output. Seven of the mixer's heaviest routines are written natively (`guest_dsp.cpp`), with
+  the same results to the bit. When the mixer is late, playing waits for it as long as there is
+  sound in reserve, so a phone that slows down doesn't stutter at once.
 
 ## Graphics
 
@@ -136,6 +138,7 @@ what it asks for:
 - **The launcher** (`src/app/Launcher.mm`) finds the disc image, Title Update 3 and the DLC
   in the app's folder (visible in the Files app), manages profiles and their saves, and holds
   the settings.
+  Run from LiveContainer, it also has a button that goes back to it (`src/app/LiveContainer.mm`).
 - **The game's screen** (`src/app/Game.mm`) runs the game, shows the in-game menu and the
   performance overlay, and passes on controllers (GameController).
 
@@ -180,10 +183,12 @@ The overhauls are mods for the PC game. The app has none of their files: it take
 - **Touch driving controls** (`touch_drive.cpp`, `src/app/TouchDrive.mm`): the app draws the buttons and a speedometer
   and presses the controller's buttons for them. The game's HUD is told not to show its dial, and its minimap and the
   markers at the bottom are moved out of the way.
+- **Gyro steering** (`gyro.cpp`, `src/app/Gyro.mm`): added to the stick as the game reads it, with the
+  game's own stick deadzone taken out of it. The driving camera can roll with the phone and look into corners.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
 
 ## Not done yet
 
 The app and runtime come from the [ProStreet port](https://github.com/DogFoxX/prostreet-ios). What
-that one does with hooks in ProStreet's own routines has to be found again in Undercover: gyro, and taps on
+that one does with hooks in ProStreet's own routines has to be found again in Undercover: taps on
 the game's own menus (a small pad with a controller's buttons is on the screen there instead).

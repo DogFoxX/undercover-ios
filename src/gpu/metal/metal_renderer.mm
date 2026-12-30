@@ -774,6 +774,15 @@ id<MTLFunction> CompileMsl(id<MTLDevice> dev, const MslShader& m, bool points, u
   NSError* err = nil;
   MTLCompileOptions* opt = [MTLCompileOptions new];
   opt.fastMathEnabled = NO;
+  // Pixel shaders may reorder and join their arithmetic (0.1.3-20). Infinities and NaNs are still kept, which the
+  // generated code tests for ("zero times anything is zero", msl.cpp), and so are the precise functions. Vertex
+  // shaders stay strict: the same vertex must land on the same spot in every pass. So do the few that write depth.
+  if (m.entry == "xe_ps" && m.source.find("[[depth(") == std::string::npos) {
+    if (@available(iOS 18.0, *)) {
+      opt.mathMode = MTLMathModeRelaxed;
+      opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    }
+  }
   if (points) opt.preprocessorMacros = @{@"XE_POINTS" : @1};
   auto t0 = std::chrono::steady_clock::now();
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(m.source.c_str()) options:opt error:&err];
@@ -4746,11 +4755,12 @@ void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   // (kMslLayout: the generated shaders' interface; a new one makes the old
   // archive's functions useless, so it starts over instead of growing)
-  constexpr uint32_t kMslLayout = 8;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9);
+  constexpr uint32_t kMslLayout = 9;  // 2: constants in three blocks (b18); 3: resolution scale across and down (0.0.8 b9);
                                       // 4: getWeights (0.1.0-5); 5: the alpha test only where it is used;
                                       // 6: jumps ahead as plain ifs (0.1.0-9);
                                       // 7: sizes of their own for shadow maps and reflections (0.1.0-12)
                                       // 8: zero times anything is zero (0.1.2-5)
+                                      // 9: pixel shaders' relaxed math (0.1.3-20)
   NSString* stamp = [NSString stringWithFormat:@"%u %@ %@ msl%u", kRecordVersion, dev.name,
                                                NSProcessInfo.processInfo.operatingSystemVersionString, kMslLayout];
   NSFileManager* fm = NSFileManager.defaultManager;

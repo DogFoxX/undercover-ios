@@ -177,10 +177,13 @@ typedef struct {
 // Gyro steering (Controls tab, "Gyro Settings"; in-game menu Controls > Gyro Settings; src/app/Gyro.h).
 // gyroMaxRotation: degrees to full lock, each way: 25, 35 or 45. gyroDeadzone: degrees each way
 // from level that don't steer, 0..2 in steps of 0.1. gyroRollOverlay: the roll line over the game in a race.
+// gyroCameraRoll: the driving camera rolls with the phone. gyroCameraLook: the hood and bumper cameras look into the corner.
 @property(nonatomic) BOOL gyroSteering;
 @property(nonatomic) NSInteger gyroMaxRotation;
 @property(nonatomic) double gyroDeadzone;
 @property(nonatomic) BOOL gyroRollOverlay;
+@property(nonatomic) BOOL gyroCameraRoll;
+@property(nonatomic) BOOL gyroCameraLook;
 + (NSArray<NSNumber*>*)gyroRotations;  // 25, 35, 45
 // Touch driving controls (Controls tab, "Touch Controls"; src/app/TouchDrive.h): there while the car is
 // driven without a controller. touchSteering: "buttons" (default) | "analogue". phoneVibration: the

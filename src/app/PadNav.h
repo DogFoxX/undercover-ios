@@ -55,5 +55,8 @@ UIImage* PSPadIcon(PSPadKey key, CGFloat size);  // the connected controller's g
 - (instancetype)initWithRoot:(UIViewController*)root;
 - (void)start;
 - (void)stop;
+// B kept down on `root` itself, with nothing over it: called each frame with the seconds it has been
+// held, and once with a negative number when it was let go or something else came up.
+@property(nonatomic, copy) void (^holdB)(double seconds);
 @property(nonatomic) BOOL blocked;  // (something is being imported)
 @end

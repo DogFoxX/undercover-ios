@@ -23,6 +23,9 @@ struct PSGyroReading {
 // `maxRotation` degrees each way. Within `deadzone` degrees of level each way it is 0, and from there it
 // grows evenly to full lock.
 + (double)steering:(double)roll maxRotation:(double)maxRotation deadzone:(double)deadzone;
+// How far the game's camera rolls with the phone, in degrees: as far as the phone (the horizon stays level), less and
+// less as it is laid flat, where the roll can't be read. No deadzone: it would show as a jerk around level.
++ (double)cameraRoll:(PSGyroReading)r;
 @end
 
 // The roll over the game in a race: a line, filled from the middle as far as the steering goes
