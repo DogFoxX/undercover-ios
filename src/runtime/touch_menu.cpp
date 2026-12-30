@@ -1205,8 +1205,8 @@ void Scripted() {
     const bool tap = !strcmp(a.what, "tap"), pinch = !strcmp(a.what, "pinch");
     const float part = tap ? (t > a.at + 0.06 ? 1.f : 0.f) : std::clamp(float((t - a.at) / std::max(0.05f, a.v[4])), 0.f, 1.f);
     const FingerIs phase = a.state == 0 ? FingerIs::Down : part >= 1 ? FingerIs::Up : FingerIs::Moved;
-    if (!strcmp(a.what, "photo")) {  // <s>:photo:<1 snapshot, 0 exit>:0: the app's buttons
-      a.v[0] != 0 ? PhotoSnapshot() : PhotoExit();
+    if (!strcmp(a.what, "photo")) {  // <s>:photo:0:0:0: the app's exit button
+      PhotoExit();
       a.state = 2;
       continue;
     }
@@ -1266,7 +1266,6 @@ void MenuFinger(uint32_t id, FingerIs phase, double x, double y) {
 }
 
 bool PhotoModeByTouch() { return g_photo.load(std::memory_order_relaxed); }
-void PhotoSnapshot() { g_photoPress = kPadA; }
 void PhotoExit() { g_photoPress = kPadB; }
 
 void MenuFingersGone() {

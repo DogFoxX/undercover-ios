@@ -2403,6 +2403,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _menuTouch = [[PSMenuTouch alloc] initWithFrame:self.view.bounds];
   _menuTouch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _menuTouch.userInteractionEnabled = NO;  // (until the game runs)
+  __weak PSGame* weakGame = self;
+  _menuTouch.message = ^(NSString* text) { [weakGame showMessage:text]; };
   [self.view addSubview:_menuTouch];
   _touch = [[PSTouchDrive alloc] initWithFrame:self.view.bounds];  // (under everything else over the game)
   _touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2653,6 +2655,21 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   UIView* box = PSHoldNotice(@"Keep holding to quit game", PS_PRIMARY, _quitProgress);
   [_toasts insertArrangedSubview:box atIndex:0];
   _quitNotice = box;
+}
+
+// A line at the top for a moment.
+- (void)showMessage:(NSString*)text {
+  if (_quitting) return;
+  UILabel* label = [UILabel new];
+  label.text = text;
+  label.textColor = UIColor.whiteColor;
+  label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  label.textAlignment = NSTextAlignmentCenter;
+  label.numberOfLines = 0;
+  UIView* box = PSMessageBox(label, UIEdgeInsetsMake(10, 16, 10, 16), 1);
+  box.userInteractionEnabled = NO;
+  [_toasts addArrangedSubview:box];
+  [UIView animateWithDuration:0.3 delay:2.5 options:0 animations:^{ box.alpha = 0; } completion:^(BOOL) { [box removeFromSuperview]; }];
 }
 
 // Show once per hot period, on the thermal notification or an already-hot launch.

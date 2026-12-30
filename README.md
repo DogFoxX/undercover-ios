@@ -84,6 +84,14 @@ Not everything of the PC mods is there: what their PC plugins do is only in wher
   or newer. Together with an overhaul, some of the pictures don't fit in the game's memory and stay the game's own.
 - **Music in Free Roam**: the races' songs while you drive around, with a card that names most of them.
 
+## Playing without a controller
+
+- **Driving**: buttons on the screen, with steering by buttons or like a stick. **Settings → Controls** has their opacity,
+  and **Edit Positions** moves and sizes them. Gyro steering is there too, also with a controller.
+- **Menus, map and garage**: touch the game itself. Lists scroll, the first tap on an entry marks it and the second opens
+  it; the map is dragged and pinched; a vinyl or a colour follows your finger, and two fingers turn the camera.
+- **Photo Mode**: drag to turn the camera, pinch to zoom. The camera button saves the picture to Photos.
+
 ## Building your own IPA
 
 The IPA is built on Windows, without a Mac, from your own copy of the game (and of HD UI, if you want it in): see

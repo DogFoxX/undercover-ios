@@ -73,6 +73,9 @@ std::atomic<float> g_liveShadow{0}, g_liveReflection{0};  // (their scales)
 std::mutex g_liveLookMu;
 std::optional<std::pair<std::string, std::string>> g_liveLook;  // name, colour table
 std::atomic<bool> g_liveLookSet{false};
+std::mutex g_pictureMu;
+PictureTaken g_picture;  // (TakePicture)
+std::atomic<bool> g_pictureWanted{false};
 struct PaceCounters {
   std::atomic<uint64_t> even{0}, longer{0}, shorter{0}, held{0}, late{0}, early{0}, latencyUs{0}, latencyFrames{0};
   std::atomic<uint64_t> inputUs{0}, inputFrames{0};
@@ -1238,6 +1241,7 @@ class MetalRenderer final : public Renderer {
       [e setFragmentTexture:src atIndex:0];
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [e endEncoding];
+      if (g_pictureWanted.load(std::memory_order_acquire)) DrawPicture(src, presentShader, direct, swizzle, vw, vh);
       // When it goes on screen (frame_pacer.h): with Frame Buffer and Hold
       // frames when late off, as soon as it is drawn. (A minimum time on
       // screen, b8, backed up the drawable queue and slowed the menus to ~27 fps.)
@@ -1998,6 +2002,46 @@ class MetalRenderer final : public Renderer {
     }
     lookFirst_ = false;
     return lookFrame_[cur].tex;
+  }
+
+  // The frame drawn once more for TakePicture, as the present pass draws it, into a picture of just its size.
+  void DrawPicture(id<MTLTexture> src, const char* shader, bool direct, uint32_t swizzle, double width, double height) {
+    PictureTaken taken;
+    {
+      std::lock_guard<std::mutex> l(g_pictureMu);
+      taken = std::exchange(g_picture, nullptr);
+      g_pictureWanted = false;
+    }
+    if (!taken) return;
+    const NSUInteger w = NSUInteger(std::lround(direct ? double(src.width) : width)), h = NSUInteger(std::lround(direct ? double(src.height) : height));
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> picture = [dev_ newTextureWithDescriptor:d];
+    id<MTLBuffer> out = [dev_ newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+    if (!picture || !out) return taken(0, 0, {});
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = picture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cmd_ renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:UtilityPipeline(shader, MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid)];
+    const uint32_t args[4] = {swizzle, 0, 0, 0};
+    const float origin[2] = {0, 0};
+    if (direct) [e setFragmentBytes:origin length:sizeof origin atIndex:0];
+    else [e setFragmentBytes:args length:sizeof args atIndex:0];
+    [e setFragmentTexture:src atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    id<MTLBlitCommandEncoder> b = [cmd_ blitCommandEncoder];
+    [b copyFromTexture:picture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                     toBuffer:out destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+    [b endEncoding];
+    [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+      if (cb.status != MTLCommandBufferStatusCompleted) return taken(0, 0, {});
+      const uint8_t* p = (const uint8_t*)out.contents;
+      taken(uint32_t(w), uint32_t(h), std::vector<uint8_t>(p, p + w * h * 4));
+    }];
   }
 
   // ------------------------------------------------------------ MetalFX upscaling
@@ -4982,7 +5026,15 @@ void PrebuildMetalPipelines(const std::string& dir, const std::string& shipped, 
 }
 
 Renderer* CreateMetalRenderer(const Memory& mem, void* metalLayer, const MetalOptions& options) {
+  TakePicture(nullptr);  // (one that the last game still owed)
+  g_pictureWanted = false;
   return new MetalRenderer(mem, (__bridge CAMetalLayer*)metalLayer, options);
+}
+
+void TakePicture(PictureTaken taken) {
+  std::lock_guard<std::mutex> l(g_pictureMu);
+  g_picture = std::move(taken);
+  g_pictureWanted.store(true, std::memory_order_release);
 }
 
 void SetLiveAntiAliasing(AntiAliasing aa) { g_liveAa = int32_t(aa); }

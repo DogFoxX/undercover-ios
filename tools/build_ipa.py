@@ -41,7 +41,7 @@ TARGET = f"arm64-apple-ios{MIN_IOS}"
 CPU = "apple-a12"  # (the oldest CPU iOS 18 runs on; clang's default for iOS is the A7's ARMv8.0)
 BUNDLE_ID = "com.undercover.ios"
 APP = "Undercover"
-FRAMEWORKS = ["UIKit", "Foundation", "QuartzCore", "CoreGraphics", "UniformTypeIdentifiers", "Metal", "MetalFX", "GameController", "CoreMotion", "CoreHaptics", "AudioToolbox", "AVFAudio"]
+FRAMEWORKS = ["UIKit", "Foundation", "QuartzCore", "CoreGraphics", "UniformTypeIdentifiers", "Metal", "MetalFX", "GameController", "CoreMotion", "CoreHaptics", "AudioToolbox", "AVFAudio", "Photos"]
 SOURCES = ["src/core", "src/app", "src/runtime", "src/runtime/mw", "src/runtime/prostreet", "src/modbuild", "src/gpu", "src/gpu/metal"]
 FFMPEG_LIB = os.path.join(ROOT, "out", "ffmpeg", "ios", "libffxma.a")
 GUEST_LIB = os.path.join(ROOT, "out", "guest", "ios", "libguest.a")
@@ -124,6 +124,7 @@ def info_plist(version, icons):
         "UIFileSharingEnabled": True,             # app root visible in Files
         "LSSupportsOpeningDocumentsInPlace": True,
         "UISupportsDocumentBrowser": False,
+        "NSPhotoLibraryAddUsageDescription": "Photos you take in the game's Photo Mode are saved to Photos.",
         "UIApplicationSupportsIndirectInputEvents": True,
         # Game Mode (iOS 18+): iOS turns it on for games, which a sideloaded app
         # can only declare here (there is no App Store category to go by).

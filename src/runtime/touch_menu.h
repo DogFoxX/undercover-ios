@@ -27,7 +27,6 @@ void TouchMenuReset();
 
 // Photo Mode by touch: its prompts are hidden, and the app shows two buttons of its own for them. Any thread.
 bool PhotoModeByTouch();
-void PhotoSnapshot();  // presses A
-void PhotoExit();      // presses B
+void PhotoExit();  // presses B
 
 }  // namespace rt

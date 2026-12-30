@@ -188,6 +188,8 @@ The overhauls are mods for the PC game. The app has none of their files: it take
   scripts' variables are read, so what is touched is what the game shows. Mostly it ends as a controller's button; lists and pictures
   go by the menu's own step functions. The map, the camera around the car, a vinyl that is edited and the paint's colours
   are set to where the finger is, in the game's own values.
+  In Photo Mode the app's own button saves the picture to Photos: the renderer draws the frame once more, without the
+  buttons over it (`gpu::TakePicture`). The game's Snapshot only sends it to EA's server, which is closed.
 - **Gyro steering** (`gyro.cpp`, `src/app/Gyro.mm`): added to the stick as the game reads it, with the
   game's own stick deadzone taken out of it. The driving camera can roll with the phone and look into corners.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.

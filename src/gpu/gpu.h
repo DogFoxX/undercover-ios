@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <vector>
 #include <string>
 
 #include "shader.h"
@@ -235,6 +236,11 @@ void SetLiveReflectionScale(float scale);
 void SetLiveLook(const std::string& look, const std::string& lookTable);  // MetalOptions::look, lookTable
 Renderer* CreateMetalRenderer(const Memory& mem, void* metalLayer, const MetalOptions& options = {});
 MetalPresentStats GetMetalStats();
+// The next frame as it is shown: with anti-aliasing, look and upscaling, at the screen's resolution, without the black
+// beside it and without what the app draws over it. BGRA, rows without a gap; empty if it failed. Called once, on a
+// thread of Metal's; not at all if the game ends before.
+using PictureTaken = std::function<void(uint32_t width, uint32_t height, std::vector<uint8_t> pixels)>;
+void TakePicture(PictureTaken taken);
 
 // Before the game starts: builds every pipeline the game made in earlier
 // sessions (recorded in `dir`/pipelines.bin), from the Metal binary archive

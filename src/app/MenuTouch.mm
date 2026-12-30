@@ -1,14 +1,56 @@
 #import "MenuTouch.h"
+#import <Photos/Photos.h>
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <vector>
 
+#include "../core/log.h"
+#include "../gpu/gpu.h"
 #include "../runtime/touch_menu.h"
 #include "../runtime/touch_ui.h"
 #import "Shared.h"
 
 // Photo Mode's buttons: as the round ones of the driving controls (TouchDrive.mm), in pixels of a screen 603 high.
 static const CGFloat kRound = 71, kApart = 88, kFromEdge = 60;
+
+// The game's picture as a PNG.
+static NSData* PngOf(uint32_t width, uint32_t height, const std::vector<uint8_t>& pixels) {
+  if (!width || !height || pixels.size() < size_t(width) * height * 4) return nil;
+  NSData* data = [NSData dataWithBytes:pixels.data() length:size_t(width) * height * 4];
+  CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGImageRef image = CGImageCreate(width, height, 8, 32, size_t(width) * 4, space, CGBitmapInfo(kCGImageAlphaNoneSkipFirst) | kCGBitmapByteOrder32Little,
+                                   provider, nullptr, false, kCGRenderingIntentDefault);
+  NSData* png = image ? UIImagePNGRepresentation([UIImage imageWithCGImage:image]) : nil;
+  CGImageRelease(image);
+  CGColorSpaceRelease(space);
+  CGDataProviderRelease(provider);
+  return png;
+}
+
+// Adds it to Photos; iOS asks for the permission the first time. `done` on the main thread, with what to tell the player.
+static void SaveToPhotos(NSData* png, void (^done)(NSString*)) {
+  void (^tell)(NSString*) = ^(NSString* text) { dispatch_async(dispatch_get_main_queue(), ^{ done(text); }); };
+  if (!png) {
+    PS_LOG("app", "photo: error: no picture");
+    return tell(@"The photo couldn't be taken");
+  }
+  [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
+    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
+      PS_LOG("app", "photo: not allowed to add to Photos (%ld)", long(status));
+      return tell(@"Not saved: allow adding to Photos in the Settings app");
+    }
+    [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
+      [[PHAssetCreationRequest creationRequestForAsset] addResourceWithType:PHAssetResourceTypePhoto data:png options:nil];
+    } completionHandler:^(BOOL saved, NSError* error) {
+      if (saved) PS_LOG("app", "photo: saved to Photos (%lu KiB)", (unsigned long)png.length / 1024);
+      else PS_LOG("app", "photo: error: %s", error.localizedDescription.UTF8String ?: "?");
+      tell(saved ? @"Saved to Photos" : @"The photo couldn't be saved");
+    }];
+  }];
+}
 
 @interface PSPhotoButton : UIButton
 @end
@@ -46,14 +88,28 @@ static const CGFloat kRound = 71, kApart = 88, kFromEdge = 60;
   b.highlighted = NO;
   b.layer.borderColor = PS_RGB(0xB6B9B8).CGColor;
   b.adjustsImageWhenHighlighted = NO;
+  b.adjustsImageWhenDisabled = NO;
   b.accessibilityLabel = label;
   b.hidden = YES;
   [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
   [self addSubview:b];
   return b;
 }
+// The game's own Snapshot only sends the picture to EA's server, which is closed.
 - (void)snapshot {
-  rt::PhotoSnapshot();
+  camButton.enabled = NO;  // (one at a time)
+  __weak PSMenuTouch* weakSelf = self;
+  gpu::TakePicture([weakSelf](uint32_t width, uint32_t height, std::vector<uint8_t> pixels) {
+    auto kept = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      SaveToPhotos(PngOf(width, height, *kept), ^(NSString* text) {
+        PSMenuTouch* me = weakSelf;
+        if (!me) return;
+        me->camButton.enabled = YES;
+        if (me.message) me.message(text);
+      });
+    });
+  });
 }
 - (void)leavePhoto {
   rt::PhotoExit();
