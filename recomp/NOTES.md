@@ -124,6 +124,9 @@ In the port: `aspect.cpp` (the wider picture: down to "World to screen"), `pictu
 - **Screen blur**: `8276B5E8` draws it, the type at +0x34 of its settings: 2 car, 4 turning, 8 whole picture; only 8 is asked for in play. No blur of the wheels.
 - **Teleport**: `82555B58`, object r3: +148 place (-y, z, x), +160 degrees, byte +201 asks for it.
 
+- **Controllers**: `8261D898` reads one (index at +36) through `82E4FC30` (`XamInputGetState`) and ignores its result: the state must be zeros when there is none. `82619558` turns it into events (`82619810`, a queue for each of four controllers; +620 its index, +656 whether it is active).
+- **Menu sliders**: `82409DD8` goes through the four queues (51-54: down, up, left, right by value) and gives the axes: +20 across, +24 up and down. Audio `82427C38` (script `UpdateSlider`), Tuning `824688E8` and `82478950` (`CanSlideRight`, `SlideRight`); both times the frame's time (`832D08A8`).
+
 ## Music
 
 EA's Pathfinder: `03SOUND.BIN`, `05SOUND.BIN` are the maps (`PFDx`), `04SOUND.BIN`, `06SOUND.BIN` very likely their streams.

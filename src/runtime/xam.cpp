@@ -422,7 +422,13 @@ GUEST_IMPORT(XamInputGetState) {
   rt::PadState s = Pad(user);
   rt::LatMark('I');
   rt::GpuNoteInputRead();
-  if (!s.connected) RT_RETURN(ERROR_DEVICE_NOT_CONNECTED_);
+  if (!s.connected) {
+    // Nothing is pressed on a controller that isn't there: the game (8261D898) doesn't look at the answer, only at
+    // the state, which would still be the one it read just before. So controllers 2 to 4 pressed what 1 did, and the
+    // menus' sliders, which take the last controller's word, never moved.
+    if (ARG(5)) memset(Host(ARG(5)), 0, 16);
+    RT_RETURN(ERROR_DEVICE_NOT_CONNECTED_);
+  }
   static std::atomic<uint32_t> packet[4];
   static rt::PadState last[4];
   if (memcmp(&last[user], &s, sizeof s) != 0) {
