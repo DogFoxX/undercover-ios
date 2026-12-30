@@ -174,7 +174,9 @@ The overhauls are mods for the PC game. The app has none of their files: it take
   its game (body, input, road, attributes) is answered from Undercover's. Its cameras are ProStreet's numbers in the game's own
   camera, which follows the car by ProStreet's routine then (still in the program, unused) and shakes by its formula. Rivals and police cars have it too: their drivers stay the game's own.
   Noob's Handling and Sharp Driving are other values for the same cars, worked out as the app is built (`Modded` in the tool)
-  and picked as the game starts.
+  and picked as the game starts. Springs, shocks and ride height are Undercover's, whose streets are bumpier than ProStreet's
+  tracks, and a car that tips over with wheels off the road gets a lower centre of gravity until it is back on them.
+  The slipstream is ProStreet's too. The career's first car has the parts of ProStreet's first car and an engine package.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
 
 ## Not done yet

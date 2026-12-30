@@ -44,6 +44,7 @@ static void StF(uint32_t a, float f) { uint32_t v; memcpy(&v, &f, 4); St32(a, v)
 static void Copy(uint32_t to, uint32_t from, int words) { for (int i = 0; i < words; ++i) St32(to + 4 * i, Ld32(from + 4 * i)); }
 
 static bool g_on = false, g_trace = false;
+static const bool g_flatTracks = getenv("PS_PS_BUMPS") && !atoi(getenv("PS_PS_BUMPS"));  // desktop: 0 = suspension and tipping as in ProStreet
 static std::string g_path;  // prostreet.dat
 static std::string g_mod;   // whose values the cars have: "" ProStreet's own, or a part of that file by name ("noob", "noob-fast", "sharp")
 static std::atomic<int> g_aids{7};  // of the player's car: 1 anti-lock brakes, 2 stability control, 4 traction control
@@ -193,7 +194,7 @@ static void Instance(uint32_t to, uint32_t handle) {  // {collection, layout, ow
 // ---- Cars ----
 enum Driver { kHuman = 0, kCop = 2, kRival = 3 };
 static bool Drives(uint32_t driver) { return driver == kHuman || driver == kRival || driver == kCop; }
-enum Kind { kSimable, kRigidBody, kCollisionBody, kInput, kIVehicle, kHumanAI, kDamage, kTyreDamage, kPlayer, kWheelDevice, kDriver, kHelp, kKinds };
+enum Kind { kSimable, kRigidBody, kCollisionBody, kInput, kIVehicle, kHumanAI, kDamage, kTyreDamage, kPlayer, kWheelDevice, kDriver, kHelp, kOther, kCone, kKinds };
 constexpr uint32_t kProxy = 0x7E000000;
 struct Car {
   uint32_t block = 0;     // ours: O, the stand-ins and so on
@@ -205,6 +206,8 @@ struct Car {
   Record* mixed = nullptr;
   std::string name;
   std::vector<uint32_t> taken;
+  std::map<uint32_t, uint32_t> slipstreams;  // other cars (by the game's number of them) -> what is known of theirs: a node of ProStreet's map
+  float height = 0, tipping = 0;  // of the centre of gravity (inches above the road); how far the car is tipping over: 0-1
   bool used = false;
 };
 static Car g_cars[32];
@@ -235,6 +238,9 @@ static uint32_t UcLook(PPCContext& ctx, uint8_t* base, uint32_t simable, uint32_
   rt::FunctionSlot(base, 0x824F1668)(ctx, base);
   return ctx.r3.u32;
 }
+
+struct Lead { uint32_t draft, id, cone, body; Car* car; };  // another car, with its slipstream
+static thread_local const Lead* t_lead;
 
 // ---- What is asked of the stand-ins ----
 static void Unknown(Kind k, int slot, uint64_t lr) {
@@ -395,6 +401,13 @@ static void AskProxy(PPCContext& ctx, uint8_t* base, uint32_t target) {
       if (slot != 1) return Pass(-1);
       ctx.f1.f64 = LdF(Uc(ctx, base, uc, 69) + 8);
       return;
+    case kOther: {  // (the other car of a slipstream: how fast it goes, as a vector)
+      if (slot != 26 || !t_lead) return Pass(-1);
+      const uint32_t to = ctx.r4.u32;
+      Copy(to, Uc(ctx, base, t_lead->body, 9), 3);
+      return;
+    }
+    case kCone: ctx.r3.u64 = slot == 9 && t_lead ? t_lead->cone : 0; return;
     default: Unknown(k, slot, ctx.lr);
   }
 }
@@ -480,6 +493,95 @@ static void Aids(PPCContext& ctx, uint8_t* base, Car* c) {
   const auto fp = ctx.fpscr;
   ctx = saved, ctx.fpscr = fp;
 }
+// Slipstreams. Undercover still has ProStreet's cone of air behind every car, with the same numbers, but nothing in it works
+// them out any more, and it has lost what makes ProStreet's strong: who has been in one keeps it for as long after pulling
+// out, up to 5 s, and at its full strength. So ProStreet's own routines (82219D18 for a pair of cars, 8221A0A0 for all of
+// them) look at Undercover's cones, in the order of ProStreet's 8264DBB0, once a step.
+constexpr uint32_t kDraft = 0x58, kDrafts = 0x837C289C;  // (the interface in ProStreet's chassis; the game's list of all cars')
+static void Slipstreams(PPCContext& ctx, uint8_t* base, float dt) {
+  static std::mutex mu;
+  static uint32_t last;
+  std::lock_guard l(mu);
+  if (const uint32_t now = Ld32(0x8327A1E8); now == last) return;
+  else last = now;
+  const PPCContext saved = ctx;
+  std::vector<Lead> cars;
+  const uint32_t list = Ld32(kDrafts + 4), n = Ld32(kDrafts + 12);
+  for (uint32_t i = 0; list && i < n && i < 256; ++i) {
+    Lead o{Ld32(list + 4 * i)};
+    if (!o.draft) continue;
+    Uc(ctx, base, o.draft, 1);
+    o.cone = Uc(ctx, base, o.draft, 6);
+    const uint32_t vehicle = Uc(ctx, base, o.draft, 9);
+    if (!o.cone || !vehicle) continue;
+    o.id = Ld32(vehicle + 8), o.body = UcLook(ctx, base, vehicle, 0x821E2EB8);
+    for (Car& c : g_cars)
+      if (c.used && c.ucChassis && c.chassis && o.draft - c.ucChassis < 0x1000) o.car = &c;
+    if (o.body) cars.push_back(o);
+  }
+  for (const Lead& own : cars) {
+    if (!own.car) continue;
+    Car* c = own.car;
+    Inside in(c);
+    Copy(c->chassis + kDraft + 152, Uc(ctx, base, own.body, 8), 3);
+    std::map<uint32_t, uint32_t> before;
+    before.swap(c->slipstreams);
+    for (const Lead& o : cars) {
+      if (o.id == own.id) continue;
+      const auto it = before.find(o.id);
+      const uint32_t known = it == before.end() ? 0 : it->second, a = c->chassis + kDraft + 152;
+      const float x = LdF(a) - LdF(o.cone), y = LdF(a + 4) - LdF(o.cone + 4), z = LdF(a + 8) - LdF(o.cone + 8);
+      if (x * x + y * y + z * z > 80 * 80 && !(known && LdF(known + 28) > 0)) continue;  // (a cone is 70 m long at most)
+      if (known) c->slipstreams[o.id] = known, before.erase(it);
+      t_lead = &o;
+      ctx.r3.u64 = c->chassis + kDraft, ctx.r4.u64 = o.id, ctx.f1.f64 = dt;
+      ps_82219D18(ctx, base);
+      t_lead = nullptr;
+    }
+    for (auto [id, node] : before) std::erase(c->taken, node), Give(node);
+    // the map as its routines walk it: {the greater, the lesser, the one above}
+    const uint32_t head = c->chassis + kDraft + 604;
+    uint32_t above = head;
+    St32(head, head), St32(head + 4, head), St32(head + 8, 0);
+    for (auto [id, node] : c->slipstreams) {
+      St32(node, 0), St32(node + 4, 0), St32(node + 8, above);
+      if (above == head) St32(head + 4, node), St32(head + 8, node);
+      else St32(above, node);
+      St32(head, node), above = node;
+    }
+    ctx.r3.u64 = c->chassis + kDraft;
+    ps_8221A0A0(ctx, base);
+  }
+  for (const Lead& own : cars) {  // (8221A228: being followed helps a little too, a tenth of what the others have from it)
+    if (!own.car) continue;
+    float sum = 0;
+    for (const Lead& o : cars)
+      if (o.car && o.car != own.car)
+        if (auto it = o.car->slipstreams.find(own.id); it != o.car->slipstreams.end()) sum += LdF(it->second + 36);
+    StF(own.car->chassis + kDraft + 340, std::clamp(sum * 0.1f, 0.f, 1.f));
+  }
+  const auto f = ctx.fpscr;
+  ctx = saved, ctx.fpscr = f;
+}
+// Undercover's kerbs, ramps and traffic tip cars over that ProStreet's flat tracks never do. ProStreet's centre of gravity
+// is right for how the car drives, so it stays, but with wheels off the road and the car leaning it goes down, and the car
+// falls back on its wheels.
+static void Tipping(PPCContext& ctx, uint8_t* base, Car* c, float dt) {
+  constexpr float kLow = 6;  // inches: knocked over as hard as it takes, a car then comes back as with the game's own handling
+  if (!c->mixed || c->height <= kLow || g_flatTracks) return;
+  const PPCContext saved = ctx;
+  float to = 0;
+  if (const uint32_t body = UcLook(ctx, base, c->simable, 0x821E2EB8); body) {
+    const float side = std::fabs(LdF(Uc(ctx, base, body, 14) + 4));  // the car's right-hand side up or down: 6 to 17 degrees
+    ctx.r3.u64 = c->chassis + 0x50;
+    Dispatch(ctx, base, Ld32(Ld32(c->chassis + 0x50) + 4 * 24));  // wheels on the road
+    if (ctx.r3.s32 < 4) to = std::clamp((side - 0.1f) / 0.2f, 0.f, 1.f);
+  }
+  const auto f = ctx.fpscr;
+  ctx = saved, ctx.fpscr = f;
+  c->tipping += std::clamp(to - c->tipping, -dt * 2, dt * 10);
+  StF(c->mixed->layout + 532, c->height + (kLow - c->height) * c->tipping);
+}
 static void ChassisSimulate(PPCContext& __restrict ctx, uint8_t* base) {
   Car* c = Find(ctx.r3.u32, false);
   if (!c) return;
@@ -487,6 +589,8 @@ static void ChassisSimulate(PPCContext& __restrict ctx, uint8_t* base) {
   St32(At(0x82BC3DA4), Ld32(0x8327A1E8));
   const float dt = float(ctx.f1.f64);
   Aids(ctx, base, c);
+  Slipstreams(ctx, base, dt);
+  Tipping(ctx, base, c, dt);
   ctx.r3.u64 = c->chassis;
   ps_822224F8(ctx, base);
   WheelsBack(c);
@@ -544,7 +648,7 @@ static bool Prepare(uint8_t* base) {
   // (a new session: its memory has none of this)
   for (Record* r : g_records) delete r;
   g_records.clear(), g_byHandle.clear(), g_byKey.clear(), g_steeringFixed.clear(), g_heap.free.clear(), g_heap.at = g_heap.end = 0;
-  for (Car& x : g_cars) x.block = x.vehicle = x.simable = x.chassis = x.engine = x.values = 0, x.ucChassis = x.ucEngine = 0, x.taken.clear(), x.mixed = nullptr, x.used = false;
+  for (Car& x : g_cars) x.block = x.vehicle = x.simable = x.chassis = x.engine = x.values = 0, x.ucChassis = x.ucEngine = 0, x.taken.clear(), x.slipstreams.clear(), x.mixed = nullptr, x.used = false;
   // ProStreet's constants and globals
   std::ifstream in(g_path, std::ios::binary);
   const std::string d((std::istreambuf_iterator<char>(in)), {});
@@ -602,7 +706,7 @@ static bool Prepare(uint8_t* base) {
 struct Mixed { uint32_t stock; std::map<uint32_t, float> weights; };  // (stock: the key of the values it is from)
 static std::map<uint32_t, Mixed> g_mixed;
 static std::mutex g_mixedLock;
-struct Upgraded { uint32_t field; int offset, size, count, type; uint32_t weight; };  // type 0: numbers, 1: pairs, 2: a curve
+struct Upgraded { uint32_t field; int offset, size, count, type; uint32_t weight, set; };  // type 0: numbers, 1: pairs, 2: a curve; set: the kind of part (its name's hash)
 static const Upgraded kUpgraded[] = {
 #include "upgrades.inc"
 };
@@ -682,6 +786,17 @@ static std::map<uint32_t, float> Weights(uint32_t vehicle, uint32_t collection, 
     else if (driver == kRival)  // (a boss's car, which isn't mixed: the best parts)
       for (const Upgraded& u : kUpgraded) weights[u.weight] = 1;
   }
+  std::set<uint32_t> raised;
+  if (driver == kHuman && !strcmp(car.name, "nis_240_sx_89"))
+    // The career's first car. ProStreet starts with a 240SX too, but not a stock one ("player_d_day": gearbox, tyres). This
+    // is that one, with ProStreet's first engine package as well: stock it takes 8 s to 60 mph, Undercover's first rivals
+    // 5 to 7. The parts that are bought come on top.
+    for (auto [set, least] : std::initializer_list<std::pair<const char*, float>>{{"transmission", .25f}, {"tires", .25f}, {"engine", .25f}, {"mass", .2f}, {"aerodynamics", .25f}, {"speed_limiter", 1.f}})
+      for (const Upgraded& u : kUpgraded)
+        if (u.set == rt::RecordHash(set) && raised.insert(u.weight).second) {
+          float& w = weights[u.weight];
+          w = least + (1 - least) * w;
+        }
   const float stock = Rating(Values(car, false)), best = Rating(Values(car, true));
   if (driver == kHuman && !weights.empty()) {
     float sum = 0;
@@ -708,6 +823,40 @@ static std::map<uint32_t, float> Weights(uint32_t vehicle, uint32_t collection, 
   if (g_trace) PS_LOG("mods", "PS rival %s: stock %.3f best %.3f, the player %.3f, wanted %.3f: parts at least %.2f", car.name, stock, best, player, wanted, w);
   for (const Upgraded& u : kUpgraded) weights[u.weight] = std::max(weights[u.weight], w);
   return weights;
+}
+static float CurveAt(uint32_t c, float x) {  // one of Undercover's curves: {from, to, least, most, scale, xs, n, ys, n, ...}
+  const float from = LdF(c), to = LdF(c + 4), least = LdF(c + 8), most = LdF(c + 12);
+  const uint32_t xs = Ld32(c + 20), n = std::min(Ld32(c + 24), 16u), ys = Ld32(c + 28);
+  if (!xs || !ys || !n || to <= from) return least;
+  const float t = std::clamp((x - from) / (to - from), 0.f, 1.f);
+  uint32_t i = 1;
+  while (i + 1 < n && LdF(xs + 4 * i) < t) ++i;
+  float y = LdF(ys);
+  if (n > 1) {
+    const float a = LdF(xs + 4 * (i - 1)), b = LdF(xs + 4 * i), k = b > a ? std::clamp((t - a) / (b - a), 0.f, 1.f) : 0.f;
+    y = LdF(ys + 4 * (i - 1)) * (1 - k) + LdF(ys + 4 * i) * k;
+  }
+  return least + (most - least) * y;
+}
+// Undercover's streets have kerbs, crests and bumps that ProStreet's flat tracks haven't, and ProStreet's cars, low and on
+// stiff springs with weak shocks, hop over them. So the springs, shocks, wheel travel and ride height are the game's own
+// for that car and its parts, which were made for these streets. The anti-roll bars and the height of the centre of
+// gravity stay ProStreet's: they are what it turns like.
+static void Suspension(Record* r, uint32_t live, std::vector<uint32_t>& taken) {
+  static constexpr struct { int ps, uc, words; } kPlain[] = {{288, 2588, 4}, {304, 2604, 4}, {256, 2572, 2}, {336, 2636, 2}};
+  for (auto [ps, uc, words] : kPlain) Copy(r->layout + ps, live + uc, words);
+  static constexpr struct { const char* name; int uc; } kShocks[] = {{"SHOCK_STIFFNESS", 304}, {"SHOCK_EXT_STIFFNESS", 400}};
+  constexpr float kSpeed = 80;  // (Undercover's go by the speed, ProStreet's hardly do)
+  for (auto [name, uc] : kShocks) {
+    auto it = r->fields.find(rt::RecordHash(name));
+    if (it == r->fields.end()) continue;
+    Field f = it->second;
+    const uint32_t to = Take(f.count * f.size + 16) + 16;
+    taken.push_back(to - 16);
+    for (uint32_t i = 0; i < f.count; ++i)
+      for (int k = 0; k < 2; ++k) StF(to + f.size * i + 4 * k, CurveAt(live + uc + 48 * k, kSpeed));
+    f.data = to, it->second = f;
+  }
 }
 // The car's own record: ProStreet's stock car with the parts that are fitted, on the wheels of Undercover's model.
 static uint32_t Mix(PPCContext& ctx, uint8_t* base, Car* c) {
@@ -753,6 +902,8 @@ static uint32_t Mix(PPCContext& ctx, uint8_t* base, Car* c) {
   if (live) {
     static constexpr struct { int ps, uc, words; } kWheels[] = {{472, 2688, 1}, {588, 2844, 1}, {264, 2580, 2}, {320, 2620, 2}, {328, 2628, 2}, {424, 2676, 2}};
     for (auto [ps, uc, words] : kWheels) Copy(r->layout + ps, live + uc, words);
+    if (!g_flatTracks) Suspension(r, live, c->taken);
+    c->height = LdF(r->layout + 532), c->tipping = 0;
   }
   for (auto& [key, f] : r->fields) f.node = 0;
   MakeHandle(r);
@@ -862,7 +1013,7 @@ static void Forget(uint32_t object, bool engine) {
   Give(mine), mine = 0;
   if (c->ucEngine || c->ucChassis) return;
   for (uint32_t a : c->taken) Give(a);
-  c->taken.clear();
+  c->taken.clear(), c->slipstreams.clear();
   if (Record* r = c->mixed) {
     std::lock_guard a(g_attributes);
     g_byHandle.erase(r->handle), g_records.erase(std::find(g_records.begin(), g_records.end(), r));
@@ -895,6 +1046,7 @@ static void Trace(PPCContext& ctx, uint8_t* base, Car* c, float dt) {
 }
 }  // namespace ps
 
+
 // ---- What ProStreet's routines call outside themselves ----
 using namespace ps;
 #define ANSWER(at) PPC_FUNC(ps_##at)
@@ -910,6 +1062,7 @@ ANSWER(821F16A0) {  // an interface of the car (r3: the car, r4: which)
     case 0x821442E0: return P(kInput, 0x821E3AC8);
     case 0x821432E0: return P(kIVehicle, 0x821E7AD8);
     case 0x82149A88: return P(kHumanAI, 0x82208830);
+    case 0x82216BD0: ctx.r3.u64 = t_lead ? Proxy(c, kCone, t_lead->id) : 0; return;
     case 0x82216438: ctx.r3.u64 = c->block + kProxies + 16 * kDamage; return;
     case 0x822151B0: return P(kTyreDamage, 0x8221C588);
     case 0x82145710: ctx.r3.u64 = c->ucChassis ? c->chassis + 0x50 : 0; return;
@@ -927,7 +1080,7 @@ ANSWER(821F16A0) {  // an interface of the car (r3: the car, r4: which)
   ctx.r3.u64 = 0;
 }
 #define NOTHING(at) ANSWER(at) { ctx.r3.u64 = 0; }
-NOTHING(821F1620) NOTHING(821FF538) NOTHING(82246E40) NOTHING(822476D0) NOTHING(822A9F38) NOTHING(822A9FF0) NOTHING(821480D0) NOTHING(8252CB88) NOTHING(8234D5D8) NOTHING(8235A4E0) NOTHING(8216CDB0)
+NOTHING(821F1620) NOTHING(821FF538) NOTHING(82246E40) NOTHING(822476D0) NOTHING(822A9F38) NOTHING(822A9FF0) NOTHING(821480D0) NOTHING(8252CB88) NOTHING(8234D5D8) NOTHING(8235A4E0) 
 NOTHING(82204010) NOTHING(821E4918) NOTHING(821E19C0) NOTHING(8234E868) NOTHING(8234BF50) NOTHING(8234B7F8) NOTHING(82357890) NOTHING(8234DBE8) NOTHING(8234E900) NOTHING(8218BDB8) NOTHING(821E1968) NOTHING(82730590)
 ANSWER(82538D90) { ctx.r3.s64 = -1; }
 ANSWER(82191158) { const uint32_t a = Take(ctx.r3.u32); if (t_car && a) t_car->taken.push_back(a); ctx.r3.u64 = a; }
@@ -980,9 +1133,21 @@ ANSWER(82352980) {
   St32(to, h);
   if (h) St32(to + 4, Ld32(h + 24)), St32(to + 12, Ld32(to + 12) | 1);
 }
-// Other cars' slipstreams: none on these physics
-ANSWER(822449F8) { St32(ctx.r3.u32, ctx.r4.u32 + 4); }
-ANSWER(82244868) { ctx.r3.u64 = t_car->block + kScratch + 0x80; }
+// Other cars' slipstreams: the map of them (find; the one there is or a new one), and the car that is looked at
+ANSWER(822449F8) {
+  const auto it = t_car->slipstreams.find(Ld32(ctx.r5.u32));
+  St32(ctx.r3.u32, it == t_car->slipstreams.end() ? ctx.r4.u32 + 4 : it->second);
+}
+ANSWER(82244868) {
+  const uint32_t id = Ld32(ctx.r4.u32);
+  uint32_t& node = t_car->slipstreams[id];
+  if (!node) node = Take(64), t_car->taken.push_back(node), St32(node + 16, id);
+  ctx.r3.u64 = node + 20;
+}
+ANSWER(8216CDB0) {
+  ctx.r3.u64 = t_lead ? Proxy(t_car, kOther, t_lead->id) : 0;
+  if (t_lead) St32(ctx.r3.u32 + 4, t_car->block);
+}
 // The road
 ANSWER(82720400) { StF(ctx.r5.u32 + 12, -1.f); ctx.r3.u64 = 0; }
 ANSWER(827042F8) {  // how high the ground is at r4 -> r5, its normal -> r6
