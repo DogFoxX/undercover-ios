@@ -9,35 +9,39 @@
 #include <cmath>
 
 #include "../runtime/touch_drive.h"
+#include "touch_layout.h"
 
-// Sizes and places are those of the design (docs/TOUCH_CONTROLS_DESIGN.md): pixels of a screen
-// 1311 x 603, scaled by the height. What is on the left keeps its distance to the left edge, what
-// is on the right to the right one.
-static const CGFloat kDesignW = 1311, kDesignH = 603;
+using touch::Item;
+
+// Sizes are those of the design (docs/TOUCH_CONTROLS_DESIGN.md): pixels of a screen 603 high, scaled by the height
+// and by the Scale of "Edit Positions". Where each control is: touch_layout.h.
+static const CGFloat kPlateW = 134, kPlateGap = 28;  // the steering buttons
 static const CGFloat kPadTravel = 64;  // how far the analogue pad goes each way: its edge is at the arrow then
 #define TD_BACK PS_RGB(0x1E1E1E)
 #define TD_BORDER PS_RGB(0xB6B9B8)
 #define TD_PRESSED PS_RGB(0x3A3C3E)
+#define TD_OFF PS_RGB(0x77797A)      // an icon whose button does nothing now
+#define TD_UNLIT PS_RGB(0x37393B)
+// The blue of the game's own speedometer: its digits, "km/h" and the speedbreaker's bar.
+#define TD_BLUE_LIT PS_RGB(0xA6F0DB)
+#define TD_BLUE PS_RGB(0x67D4C7)
+#define TD_BLUE_END PS_RGB(0x8FEBD9)
+#define TD_BLUE_OFF PS_RGB(0x4EAB9B)
 
 #pragma mark - Speedometer
 
 namespace {
 
-constexpr int kRpmBars = 45, kBoostBars = 22;
-
 // What the speedometer shows, in the steps it can show: it is only drawn when one changes.
 struct SpeedoLook {
-  int gear = -1, speed = -1, rpm = 0, red = 0, perfectFrom = 0, perfectTo = 0;
-  int shots = 0, nitrous = 0;  // (1/60 of the bar)
-  int boost = 0;
-  bool hasNitrous = false, refilling = false, empty = false, hasTurbo = false;
-  bool abs = false, sm = false, tc = false;
+  int gear = -1, speed = -1;
+  int nitrous = 0, speedbreaker = 0;  // 1/112 of the bar
+  bool ready = false, kmh = true;
   bool operator==(const SpeedoLook&) const = default;
 };
+constexpr int kBar = 112;  // the bars' length
 
-// No shot to use now: none left, or the next one is still filling up.
-bool NoShotLeft(const rt::DriveGauges& g) { return g.nitrousEmpty || (g.shots <= 0 && !g.nitrousUsed); }
-bool Refilling(const rt::DriveGauges& g) { return !g.nitrousUsed && g.nitrousLeft < 0.995f; }
+int Steps(float part) { return part > 0 ? std::max(1, int(std::lround(part * kBar))) : 0; }
 
 }  // namespace
 
@@ -66,24 +70,10 @@ bool Refilling(const rt::DriveGauges& g) { return !g.nitrousUsed && g.nitrousLef
   SpeedoLook n;
   n.gear = g.gear;
   n.speed = std::clamp(int(std::lround(std::fabs(g.speed))), 0, 999);
-  const float most = std::max(g.maxRpm, 1.f);
-  auto bar = [&](float rpm) { return std::clamp(int(std::lround(rpm / most * kRpmBars)), 0, kRpmBars); };
-  n.rpm = bar(g.rpm);
-  n.red = bar(g.redline);
-  if (g.perfectHigh > g.perfectLow && g.perfectLow > 0) {
-    n.perfectFrom = bar(g.perfectLow);
-    n.perfectTo = std::max(n.perfectFrom + 1, bar(g.perfectHigh));
-  }
-  n.hasNitrous = g.nitrous;
-  if (g.nitrous) {
-    n.shots = std::clamp(g.shots, 0, 9);
-    n.empty = NoShotLeft(g);
-    n.nitrous = n.empty ? 60 : int(std::lround(g.nitrousLeft * 60));
-    n.refilling = Refilling(g);
-  }
-  n.hasTurbo = g.turbo;
-  if (g.turbo) n.boost = std::clamp(int(std::lround(g.boost * kBoostBars)), 0, kBoostBars);
-  n.abs = g.abs, n.sm = g.stability, n.tc = g.traction;
+  n.kmh = g.kmh;
+  n.nitrous = Steps(g.nitrous);
+  n.ready = g.nitrousReady;
+  n.speedbreaker = Steps(g.speedbreaker);
   if (n == _look) return;
   _look = n;
   _drawn = now;
@@ -117,18 +107,36 @@ enum : uint8_t { sA = 1, sB = 2, sC = 4, sD = 8, sE = 16, sF = 32, sG = 64 };
 static const uint8_t kDigits[10] = {
     sA | sB | sC | sD | sE | sF, sB | sC, sA | sB | sG | sE | sD, sA | sB | sG | sC | sD, sF | sG | sB | sC,
     sA | sF | sG | sC | sD, sA | sF | sG | sE | sC | sD, sA | sB | sC, 0x7F, sA | sB | sC | sD | sF | sG};
-static const uint8_t kReverse = sE | sG, kNeutral = sE | sG | sC;  // r, n
+static const uint8_t kReverse = sE | sG, kNeutral = sB | sC | sE | sF;  // r, N (with a line across)
 
-static void Digit(CGContextRef c, CGRect r, CGFloat t, uint8_t lit, bool showUnlit) {
+static void Digit(CGContextRef c, CGRect r, CGFloat t, uint8_t lit) {
   const CGFloat l = CGRectGetMinX(r) + t / 2, x = CGRectGetMaxX(r) - t / 2;
   const CGFloat top = CGRectGetMinY(r) + t / 2, bottom = CGRectGetMaxY(r) - t / 2, mid = (top + bottom) / 2;
   const CGPoint ends[7][2] = {{{l, top}, {x, top}}, {{x, top}, {x, mid}}, {{x, mid}, {x, bottom}}, {{l, bottom}, {x, bottom}},
                               {{l, mid}, {l, bottom}}, {{l, top}, {l, mid}}, {{l, mid}, {x, mid}}};
-  for (int pass = showUnlit ? 0 : 1; pass < 2; pass++) {
-    CGContextSetFillColorWithColor(c, (pass ? TD_BORDER : PS_RGB(0x37393B)).CGColor);
+  for (int pass = 0; pass < 2; pass++) {
+    CGContextSetFillColorWithColor(c, (pass ? TD_BLUE_LIT : TD_UNLIT).CGColor);
     for (int i = 0; i < 7; i++)
       if (bool(lit >> i & 1) == bool(pass)) Segment(c, ends[i][0], ends[i][1], t);
   }
+}
+
+// A straight bar with round ends, filled from `from` to `to` as far as `part` of it.
+static void Bar(CGContextRef c, CGFloat y, int part, UIColor* from, UIColor* to) {
+  const CGRect all = CGRectMake(183, y - 3.5, kBar, 7);
+  [TD_UNLIT setFill];
+  [[UIBezierPath bezierPathWithRoundedRect:all cornerRadius:3.5] fill];
+  if (part <= 0) return;
+  CGRect full = all;
+  full.size.width = std::max<CGFloat>(7, part);
+  CGContextSaveGState(c);
+  [[UIBezierPath bezierPathWithRoundedRect:full cornerRadius:3.5] addClip];
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGGradientRef g = CGGradientCreateWithColors(space, (__bridge CFArrayRef) @[ (__bridge id)from.CGColor, (__bridge id)to.CGColor ], nullptr);
+  CGContextDrawLinearGradient(c, g, all.origin, CGPointMake(CGRectGetMaxX(all), all.origin.y), 0);
+  CGGradientRelease(g);
+  CGColorSpaceRelease(space);
+  CGContextRestoreGState(c);
 }
 
 - (void)drawRect:(CGRect)rect {
@@ -138,64 +146,35 @@ static void Digit(CGContextRef c, CGRect r, CGFloat t, uint8_t lit, bool showUnl
   [[TD_BACK colorWithAlphaComponent:self.backOpacity] setFill];
   [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 317, 87) cornerRadius:22] fill];
   const SpeedoLook& s = _look;
-  const UIColor* dim = PS_RGB(0x37393B);
 
   const uint8_t gear = s.gear == 0 ? kReverse : s.gear <= 1 ? kNeutral : kDigits[std::min(s.gear - 1, 9)];
-  Digit(c, CGRectMake(28, 14, 16, 26), 3, gear, true);
+  Digit(c, CGRectMake(24, 26.5, 16, 26), 3, gear);
+  if (s.gear == 1 || s.gear < 0) {
+    CGContextSetStrokeColorWithColor(c, TD_BLUE_LIT.CGColor);
+    CGContextSetLineWidth(c, 3);
+    const CGPoint across[] = {{27.6, 30.5}, {36.4, 48.5}};
+    CGContextStrokeLineSegments(c, across, 2);
+  }
   const int speed = std::max(s.speed, 0);
   const int digits[3] = {speed / 100, speed / 10 % 10, speed % 10};
   for (int i = 0; i < 3; i++) {
     const bool blank = (i == 0 && speed < 100) || (i == 1 && speed < 10);
-    Digit(c, CGRectMake(56 + 25 * i, 7, 19, 33), 3.4, blank ? 0 : kDigits[digits[i]], true);
+    Digit(c, CGRectMake(54 + 28 * i, 16.5, 22, 36), 3.9, blank ? 0 : kDigits[digits[i]]);
   }
+  static UIFont* const font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium width:UIFontWidthCondensed];
+  NSDictionary* look = @{NSFontAttributeName : font, NSForegroundColorAttributeName : TD_BLUE, NSKernAttributeName : @0.5};
+  NSString* unit = s.kmh ? @"km/h" : @"mph";
+  [unit drawAtPoint:CGPointMake(132 - [unit sizeWithAttributes:look].width, 71 - font.ascender) withAttributes:look];
 
-  if (s.hasNitrous) {
-    static UIImage* const icon = PSSvgImage(@"nitrous", 48);
-    [[icon imageWithTintColor:TD_BORDER renderingMode:UIImageRenderingModeAlwaysOriginal] drawInRect:CGRectMake(133, 4, 20, 20)];
-    const CGRect bar = CGRectMake(153, 11, 86, 6);
-    [dim setFill];
-    [[UIBezierPath bezierPathWithRoundedRect:bar cornerRadius:3] fill];
-    if (s.nitrous > 0) {
-      [(s.empty ? PS_RGB(0xD32C37) : s.refilling ? TD_BORDER : PS_ACCENT) setFill];
-      CGRect f = bar;
-      f.size.width = std::max<CGFloat>(6, bar.size.width * s.nitrous / 60);
-      [[UIBezierPath bezierPathWithRoundedRect:f cornerRadius:3] fill];
-    }
-    // "x2": the x in the same strokes as the digit
-    CGContextSetStrokeColorWithColor(c, TD_BORDER.CGColor);
-    CGContextSetLineWidth(c, 1.4);
-    const CGPoint x[] = {{246, 11.5}, {252, 18.5}, {252, 11.5}, {246, 18.5}};
-    CGContextStrokeLineSegments(c, x, 4);
-    Digit(c, CGRectMake(255, 9, 8, 11.5), 1.6, kDigits[s.shots], false);
-  }
-
-  if (s.hasTurbo) {
-    [TD_BORDER setFill];
-    for (int i = 0; i < 2; i++) {
-      const CGFloat x = 138 + 8 * i, y = 36;
-      UIRectFill(CGRectMake(x - 2.5, y - 0.6, 5, 1.2));
-      UIRectFill(CGRectMake(x - 0.6, y - 2.5, 1.2, 5));
-    }
-    for (int i = 0; i < kBoostBars; i++) {
-      [(i < s.boost ? TD_BORDER : dim) setFill];
-      UIRectFill(CGRectMake(153 + i * 5.2, 30, 2.4, 11));
-    }
-  }
-
-  for (int i = 0; i < kRpmBars; i++) {
-    const bool lit = i < s.rpm, red = i >= s.red, perfect = i >= s.perfectFrom && i < s.perfectTo;
-    [(perfect ? (lit ? PS_ACCENT : PS_RGB(0x7A6326)) : red ? (lit ? PS_RGB(0xD32C37) : PS_RGB(0x53272A)) : lit ? TD_BORDER : dim) setFill];
-    UIRectFill(CGRectMake(25 + i * 5.36, 51, 2.8, 26));
-  }
-
-  UIFont* font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
-  auto text = [&](NSString* t, CGFloat y, bool on) {
-    [t drawAtPoint:CGPointMake(274, y - font.lineHeight / 2)
-        withAttributes:@{NSFontAttributeName : font, NSForegroundColorAttributeName : on ? PS_ACCENT : TD_BORDER}];
+  auto icon = [](UIImage* image, CGFloat y, CGFloat size, UIColor* color) {
+    [[image imageWithTintColor:color renderingMode:UIImageRenderingModeAlwaysOriginal]
+        drawInRect:CGRectMake(164 - size / 2, y - size / 2, size, size)];
   };
-  text(@"ABS", 28, s.abs);
-  text(@"SM", 44.5, s.sm);
-  text(@"TC", 61, s.tc);
+  static UIImage *const breaker = PSSvgImage(@"speedbreaker", 48), *const bottle = PSSvgImage(@"nitrous", 52);
+  icon(breaker, 28.5, 24, s.speedbreaker ? TD_BLUE_LIT : TD_BLUE_OFF);
+  Bar(c, 28.5, s.speedbreaker, TD_BLUE, TD_BLUE_END);
+  icon(bottle, 58.5, 26, s.ready ? PS_ACCENT : TD_OFF);
+  Bar(c, 58.5, s.nitrous, s.ready ? PS_RGB(0xE0AE1E) : PS_RGB(0x6A6C6D), s.ready ? PS_RGB(0xF6CE4C) : PS_RGB(0x8A8C8D));
 }
 
 @end
@@ -214,29 +193,33 @@ struct Finger {
   bool onNitrous = false;  // Gas: on its nitrous icon
 };
 
-constexpr CFTimeInterval kNitrousPress = 0.15;
-
 }  // namespace
 
 @implementation PSTouchDrive {
   PSSpeedo* _speedo;
   NSMapTable<UITouch*, NSNumber*>* _touches;  // which of _fingers each is
   std::array<Finger, 10> _fingers;
-  CAShapeLayer *_pause, *_view, *_reset, *_lookBack, *_handbrake, *_brake, *_gas, *_shift;
-  CAShapeLayer *_pad, *_knob, *_left, *_right;  // steering: the round pad (Analogue), the two plates (Buttons)
+  CAShapeLayer *_pause, *_view, *_reset, *_map, *_lookBack, *_breaker, *_raceNow, *_handbrake, *_brake, *_gas;
+  CAShapeLayer *_pad, *_knob, *_left, *_right;  // steering: the round pad and its knob (Analogue), the two plates (Buttons)
   CAShapeLayer *_padMarks, *_plateMarks;        // their "<" and ">"
-  CAShapeLayer* _gasTop;                        // two more lines where the nitrous icon would be
-  CALayer* _nitrousIcon;
+  CALayer *_nitrousIcon, *_breakerIcon;
   CALayer* _steering;  // all of the steering: faded as one
-  CGFloat _k, _w;
-  CGFloat _column;      // the middle of the left edge's buttons
-  CGFloat _shiftRight;  // the camera at the right: the speedometer moves in
+  CAShapeLayer* _gear;                          // only in "Edit Positions": over the game it is the in-game menu's own
+  CGFloat _k;       // points to a design pixel
+  double _scales[touch::kItems];  // 1: the design's size
+  touch::Screen _screen;
+  touch::Point _saved[touch::kItems];  // as moved in "Edit Positions"
+  bool _moved[touch::kItems];
+  touch::Point _centers[touch::kItems];   // where they are now
   UIInterfaceOrientation _laidOut;
-  BOOL _analogue, _drag, _nitrous, _burnout, _noShot;
+  BOOL _analogue, _ready, _breakerLeft, _raceNowShown;  // (nitrous can be used, there is speedbreaker, Race Now is there)
   float _steer, _target;  // now, and where the fingers want it
-  CFTimeInterval _last, _nitrousUntil;
+  CFTimeInterval _last;
   uint32_t _held;
   BOOL _wasShown;
+  BOOL _editing;  // in "Edit Positions", shrunk: how large the screen itself is, and its safe area
+  CGSize _editScreen;
+  UIEdgeInsets _editSafe;
 }
 
 static CAShapeLayer* Plate(CALayer* in, bool border) {
@@ -266,35 +249,49 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     _touches = [NSMapTable strongToStrongObjectsMapTable];
     _analogue = [PSSettings.shared.touchSteering isEqualToString:@"analogue"];
     CALayer* me = self.layer;
-    _pause = Plate(me, false), _view = Plate(me, false), _reset = Plate(me, false);
-    _lookBack = Plate(me, true), _handbrake = Plate(me, true), _brake = Plate(me, true), _gas = Plate(me, true);
-    _shift = Plate(me, true);
+    _pause = Plate(me, false), _view = Plate(me, false), _reset = Plate(me, false), _map = Plate(me, false);
+    _lookBack = Plate(me, true), _breaker = Plate(me, true), _raceNow = Plate(me, true);
+    _handbrake = Plate(me, true), _brake = Plate(me, true), _gas = Plate(me, true);
     _steering = [CALayer layer];
     [me addSublayer:_steering];
     _left = Plate(_steering, true), _right = Plate(_steering, true), _pad = Plate(_steering, true);
     _plateMarks = Lines(_steering, PS_ACCENT), _padMarks = Lines(_steering, PS_ACCENT);
     _knob = Plate(_steering, false);
     _knob.fillColor = PS_ACCENT.CGColor;
-    _gasTop = Lines(_gas, PS_ACCENT);
     _nitrousIcon = [CALayer layer];
-    [_gas addSublayer:_nitrousIcon];
+    _breakerIcon = [CALayer layer];
     _speedo = [PSSpeedo new];
     [self addSubview:_speedo];
     _dimmedOpacity = 1;
+    [self readLayout];
     [self fade];
   }
   return self;
 }
 
+- (void)readLayout {
+  PSSettings* st = PSSettings.shared;
+  for (int i = 0; i < touch::kItems; i++) {
+    NSNumber* own = st.touchScales[@(touch::kItemIds[i])];
+    _scales[i] = touch::Scale(double(st.touchScale) / 100, own ? own.doubleValue : 1);
+  }
+  for (int i = 0; i < touch::kItems; i++) {
+    NSArray<NSNumber*>* at = st.touchPositions[@(touch::kItemIds[i])];
+    _moved[i] = at != nil;
+    if (at) _saved[i] = {at[0].doubleValue, at[1].doubleValue};
+  }
+}
+
 // The Opacity setting: each control as a whole, but the speedometer's background only. Each has its own, so what is
 // blended is no larger than they are.
 - (void)fade {
-  const float opacity = float(PSSettings.shared.touchOpacity) / 100;
+  float opacity = float(PSSettings.shared.touchOpacity) / 100;
+  if (_editing) opacity = std::max(opacity, 0.6f);  // (what can't be seen can't be moved)
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  for (CALayer* l in @[ _steering, _shift, _lookBack, _handbrake, _brake, _gas ]) l.opacity = opacity;
+  for (CALayer* l in @[ _steering, _lookBack, _breaker, _raceNow, _handbrake, _brake, _gas ]) l.opacity = opacity;
   [CATransaction commit];
-  for (CALayer* l in @[ _pause, _view, _reset ]) l.opacity = _dimmed ? std::min(opacity, _dimmedOpacity) : opacity;
+  for (CALayer* l in @[ _pause, _view, _reset, _map ]) l.opacity = _dimmed ? std::min(opacity, _dimmedOpacity) : opacity;
   _speedo.backOpacity = opacity;
 }
 
@@ -311,7 +308,7 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     _analogue = analogue;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [self placePad];
+    [self place];
     [self arrange];
     [CATransaction commit];
   }
@@ -321,20 +318,28 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 - (BOOL)shown {
   return !self.hidden;
 }
-- (CGFloat)left:(CGFloat)x {
-  return x * _k;
+- (CGPoint)middle:(Item)i {
+  return CGPointMake(_centers[i].x * _k, _centers[i].y * _k);
 }
-- (CGFloat)right:(CGFloat)x {
-  return _w - (kDesignW - x) * _k;
+// What an item covers, in design pixels.
+- (touch::Box)box:(Item)i {
+  const touch::Point half = touch::Half(i, _analogue);
+  return touch::Around(_centers[i], {half.x * _scales[i], half.y * _scales[i]});
 }
 - (CGPoint)gearCenter {
-  return CGPointMake(_column, 44 * _k);
+  return [self middle:touch::kMenu];
 }
 - (CGFloat)gearSize {
-  return 60 * _k;
+  return 60 * _k * _scales[touch::kMenu];
 }
+// The top of what is in the lower middle of the screen, where the gyro's roll line goes: its bottom if nothing is.
 - (CGFloat)lookBackTop {
-  return 508 * _k;
+  double top = touch::kDesignH;
+  for (int i = 0; i < touch::kItems; i++) {
+    const touch::Box b = [self box:Item(i)];
+    if (b.right > _screen.w * 0.35 && b.left < _screen.w * 0.65 && b.bottom > touch::kDesignH * 0.75) top = std::min(top, b.top);
+  }
+  return std::max(top, touch::kDesignH / 2) * _k;
 }
 
 - (void)icon:(UIImage*)image in:(CALayer*)parent at:(CGPoint)center color:(UIColor*)color {
@@ -359,38 +364,53 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
   if (size.width <= size.height) return;  // (only in landscape, as the game)
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  _w = size.width;
-  _k = size.height / kDesignH;
-  const CGFloat k = _k;
-  // The camera cut-out is in the middle of one of the short sides. The left edge's buttons are clear of it either
-  // way round: just inside the 16:9 picture, and never in the unsafe area. The speedometer makes room for it.
-  _shiftRight = 0;
+  _k = size.height / touch::kDesignH;
+  // Shrunk in "Edit Positions": the room at its edges is that of the whole screen, shrunk as well.
+  const CGFloat shrunk = _editing ? size.height / std::max<CGFloat>(1, _editScreen.height) : 1;
+  const UIEdgeInsets safe = _editing ? _editSafe : self.safeAreaInsets;
   const UIInterfaceOrientation o = self.window.windowScene.interfaceOrientation;
-  const UIEdgeInsets safe = self.safeAreaInsets;
   _laidOut = o;
-  _column = std::max({44 * k, (_w - size.height * 16 / 9) / 2 + 30 * k, safe.left + 4 + 30 * k});
-  if (o == UIInterfaceOrientationLandscapeLeft && safe.right > 30)
-    _shiftRight = std::max<CGFloat>(0, safe.right - (kDesignW - 1274) * k);
+  _screen.w = size.width / _k;
+  _screen.px = shrunk / _k;
+  _screen.safeLeft = safe.left * _screen.px;
+  _screen.safeRight = safe.right * _screen.px;
+  // The camera cut-out is in the middle of one of the short sides.
+  _screen.camera = o == UIInterfaceOrientationLandscapeLeft ? 1 : o == UIInterfaceOrientationLandscapeRight ? -1 : 0;
+  CGFloat k = _k;  // points to a design pixel of the control being drawn
+  auto of = [&](Item i) { k = self->_k * self->_scales[i]; };
 
-  auto round = [&](CAShapeLayer* l, CGPoint at, CGFloat r, UIImage* icon, UIColor* color) {
+  auto round = [&](CAShapeLayer* l, CGFloat r, UIImage* icon, UIColor* color) {
     l.sublayers = nil;
     l.lineWidth = 3 * k;
-    l.position = at;
     l.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:r * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
     [self icon:icon in:l at:CGPointZero color:color];
   };
-  const CGFloat column = _column;
-  round(_pause, {column, 118 * k}, 30, PSSymbol(@"pause.fill", 24 * k, UIImageSymbolWeightBold), UIColor.whiteColor);
-  round(_view, {column, 192 * k}, 30, PSSymbol(@"camera.fill", 21 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
-  round(_reset, {column, 266 * k}, 30, PSSymbol(@"arrow.clockwise", 25 * k, UIImageSymbolWeightSemibold), UIColor.whiteColor);
-  round(_lookBack, {_w / 2, 543 * k}, 34, PSSvgImage(@"rear-view", 48 * k), PS_ACCENT);
-  round(_handbrake, {[self right:1033], 352 * k}, 34, PSSvgImage(@"handbrake", 48 * k), PS_ACCENT);
+  of(touch::kMenu);
+  if (_gear) round(_gear, 30, PSSymbol(@"gearshape.fill", 27 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  of(touch::kPause);
+  round(_pause, 30, PSSymbol(@"pause.fill", 24 * k, UIImageSymbolWeightBold), UIColor.whiteColor);
+  of(touch::kView);
+  round(_view, 30, PSSymbol(@"camera.fill", 21 * k, UIImageSymbolWeightRegular), UIColor.whiteColor);
+  of(touch::kReset);
+  round(_reset, 30, PSSymbol(@"arrow.clockwise", 25 * k, UIImageSymbolWeightSemibold), UIColor.whiteColor);
+  of(touch::kMap);
+  round(_map, 30, PSSvgImage(@"map", 33 * k), UIColor.whiteColor);
+  of(touch::kLookBack);
+  round(_lookBack, 34, PSSvgImage(@"rear-view", 48 * k), PS_ACCENT);
+  of(touch::kSpeedbreaker);
+  round(_breaker, 34, nil, nil);
+  [self drawBreaker];
+  [_breaker addSublayer:_breakerIcon];
+  of(touch::kRaceNow);
+  round(_raceNow, 34, nil, nil);
+  [self icon:PSSvgImage(@"race-now", 42 * k) in:_raceNow at:CGPointMake(0.6 * k, 0) color:PS_ACCENT];
+  of(touch::kHandbrake);
+  round(_handbrake, 34, PSSvgImage(@"handbrake", 48 * k), PS_ACCENT);
 
-  auto plate = [&](CAShapeLayer* l, CGRect r, CGFloat radius) {
+  auto plate = [&](CAShapeLayer* l, CGFloat width, CGFloat height, CGFloat radius) {
     l.sublayers = nil;
     l.lineWidth = 5 * k;
-    l.position = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-    const CGRect about = CGRectMake(-r.size.width / 2, -r.size.height / 2, r.size.width, r.size.height);
+    const CGRect about = CGRectMake(-width / 2 * k, -height / 2 * k, width * k, height * k);
     l.path = [UIBezierPath bezierPathWithRoundedRect:about cornerRadius:radius * k].CGPath;
   };
   auto rows = [&](CAShapeLayer* l, CGFloat halfWidth, CGFloat first, int n) {  // (accent lines, 18 apart)
@@ -402,104 +422,84 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
     l.lineWidth = 3 * k;
     l.path = p.CGPath;
   };
-  plate(_brake, CGRectMake([self right:959], 443 * k, 147 * k, 123 * k), 30);
+  of(touch::kBrake);
+  plate(_brake, 147, 123, 30);
   rows(Lines(_brake, PS_ACCENT), 58, -36, 5);
-  plate(_gas, CGRectMake([self right:1137], 391 * k, 89 * k, 175 * k), 30);
+  of(touch::kGas);
+  plate(_gas, 89, 175, 30);
   rows(Lines(_gas, PS_ACCENT), 29, -8.5, 5);
-  rows(_gasTop, 29, -44.5, 2);
-  [_gas addSublayer:_gasTop];
   [self drawNitrous];
   [_gas addSublayer:_nitrousIcon];
 
-  plate(_shift, CGRectMake([self left:197], 174 * k, 91 * k, 176 * k), 26);
-  {
-    CAShapeLayer* marks = Lines(_shift, PS_ACCENT);
-    marks.lineWidth = 3 * k;
-    UIBezierPath* p = [UIBezierPath bezierPath];
-    for (int up = -1; up <= 1; up += 2) {
-      [p moveToPoint:CGPointMake(-15 * k, 46 * up * k)];
-      [p addLineToPoint:CGPointMake(0, 60 * up * k)];
-      [p addLineToPoint:CGPointMake(15 * k, 46 * up * k)];
-    }
-    marks.path = p.CGPath;
-    CAShapeLayer* gate = Lines(_shift, TD_BORDER);  // (a gear stick's gate)
-    gate.lineWidth = 3 * k;
-    p = [UIBezierPath bezierPath];
-    const CGFloat g[][4] = {{-11, -10, -11, 10}, {0, -10, 0, 10}, {11, -10, 11, -4}, {-11, 0, 7, 0}};
-    for (auto& s : g) {
-      [p moveToPoint:CGPointMake(s[0] * k, s[1] * k)];
-      [p addLineToPoint:CGPointMake(s[2] * k, s[3] * k)];
-    }
-    [p moveToPoint:CGPointMake(11 * k, -4 * k)];
-    [p addQuadCurveToPoint:CGPointMake(7 * k, 0) controlPoint:CGPointMake(11 * k, 0)];
-    gate.path = p.CGPath;
-  }
-
-  const CGPoint middle = [self steering];
-  round(_pad, middle, 62, nil, nil);
+  of(touch::kSteering);
+  round(_pad, 62, nil, nil);
   _pad.lineWidth = 5 * k;
-  [self placePad];
   _knob.path = [UIBezierPath bezierPathWithArcCenter:CGPointZero radius:26 * k startAngle:0 endAngle:2 * M_PI clockwise:YES].CGPath;
-  for (int side = -1; side <= 1; side += 2) {
-    CAShapeLayer* l = side < 0 ? _left : _right;
-    l.lineWidth = 4 * k;
-    l.position = middle;
-    // From the arrow's point around to the knob, which it leaves room for.
-    const CGFloat r = 47, half = 32, in = std::sqrt(r * r - half * half), a = std::asin(half / r);
-    UIBezierPath* p = [UIBezierPath bezierPath];
-    [p moveToPoint:CGPointMake(side * 139 * k, 0)];
-    [p addLineToPoint:CGPointMake(side * 106 * k, -half * k)];
-    [p addLineToPoint:CGPointMake(side * in * k, -half * k)];
-    if (side > 0)
-      [p addArcWithCenter:CGPointZero radius:r * k startAngle:-a endAngle:a clockwise:YES];
-    else
-      [p addArcWithCenter:CGPointZero radius:r * k startAngle:M_PI + a endAngle:M_PI - a clockwise:NO];
-    [p addLineToPoint:CGPointMake(side * 106 * k, half * k)];
-    [p closePath];
-    l.path = p.CGPath;
-  }
-  auto marks = [&](CAShapeLayer* l, CGFloat x) {
+  for (CAShapeLayer* l in @[ _left, _right ]) plate(l, kPlateW, 108, 30);
+  auto marks = [&](CAShapeLayer* l, CGFloat x, CGFloat halfWidth, CGFloat halfHeight) {  // "<" and ">", x from the middle
     UIBezierPath* p = [UIBezierPath bezierPath];
     for (int side = -1; side <= 1; side += 2) {
-      [p moveToPoint:CGPointMake(side * (x - 6) * k, -14 * k)];
-      [p addLineToPoint:CGPointMake(side * (x + 6) * k, 0)];
-      [p addLineToPoint:CGPointMake(side * (x - 6) * k, 14 * k)];
+      [p moveToPoint:CGPointMake(side * (x - halfWidth) * k, -halfHeight * k)];
+      [p addLineToPoint:CGPointMake(side * (x + halfWidth) * k, 0)];
+      [p addLineToPoint:CGPointMake(side * (x - halfWidth) * k, halfHeight * k)];
     }
     l.lineWidth = 3 * k;
-    l.position = middle;
     l.path = p.CGPath;
   };
-  marks(_plateMarks, 84);
-  marks(_padMarks, 135);
-  _speedo.frame = CGRectMake([self right:957] - _shiftRight, 208 * k, 317 * k, 87 * k);
+  marks(_plateMarks, (kPlateW + kPlateGap) / 2, 8, 18);
+  marks(_padMarks, 135, 6, 14);
+  [self place];
   [self arrange];
   [CATransaction commit];
-  // The minimap, at its own size: straight above the steering. Its top runs over the drivers' list in the races that
-  // show one (the user's choice).
-  rt::SetTouchMinimap(middle.x, 405 * k, 1, _w, size.height);
+  // The minimap, at its own size: above where the steering is until it is moved, beside the column of buttons.
+  if (!_editing) {
+    const touch::Point menu = touch::DefaultCenter(touch::kMenu, _screen);
+    rt::SetTouchMinimap((menu.x + 139) * _k, 332 * _k, size.width, size.height);
+  }
+}
+
+// Everything to its place, for the steering in use.
+- (void)place {
+  for (int i = 0; i < touch::kItems; i++)
+    _centers[i] = touch::Place(Item(i), _moved[i] ? &_saved[i] : nullptr, _scales[i], _analogue, _screen, !_editing);
+  const struct {
+    Item item;
+    CALayer* layer;
+  } all[] = {{touch::kMenu, _gear},   {touch::kPause, _pause},       {touch::kView, _view},
+             {touch::kReset, _reset}, {touch::kMap, _map},           {touch::kLookBack, _lookBack},
+             {touch::kSpeedbreaker, _breaker}, {touch::kRaceNow, _raceNow}, {touch::kHandbrake, _handbrake},
+             {touch::kBrake, _brake}, {touch::kGas, _gas}};
+  for (const auto& a : all) a.layer.position = [self middle:a.item];
+  const CGPoint m = [self middle:touch::kSteering];
+  const CGFloat out = (kPlateW + kPlateGap) / 2 * _k * _scales[touch::kSteering];
+  _left.position = CGPointMake(m.x - out, m.y);
+  _right.position = CGPointMake(m.x + out, m.y);
+  _plateMarks.position = _padMarks.position = m;
+  [self placePad];
+  const CGFloat k = _k * _scales[touch::kSpeedo];
+  const CGRect speedo = CGRectMake(0, 0, 317 * k, 87 * k);
+  if (!CGSizeEqualToSize(_speedo.bounds.size, speedo.size)) _speedo.bounds = speedo;
+  _speedo.center = [self middle:touch::kSpeedo];
 }
 
 - (void)placePad {  // the analogue pad, where it is steered to: sideways only
-  const CGPoint m = [self steering];
-  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k, m.y);
+  const CGPoint m = [self middle:touch::kSteering];
+  _pad.position = _knob.position = CGPointMake(m.x + (_analogue ? _steer : 0) * kPadTravel * _k * _scales[touch::kSteering], m.y);
 }
 
-- (void)drawNitrous {  // the bottle: grey while there is no shot to use
-  [self put:PSSvgImage(@"nitrous", 54 * _k) on:_nitrousIcon at:CGPointMake(0, -47 * _k) color:_noShot ? TD_BORDER : PS_ACCENT];
+- (void)drawNitrous {  // the bottle: grey while the game takes no nitrous (none fitted, none left, not now)
+  const CGFloat k = _k * _scales[touch::kGas];
+  [self put:PSSvgImage(@"nitrous", 54 * k) on:_nitrousIcon at:CGPointMake(0, -47 * k) color:_ready ? PS_ACCENT : TD_OFF];
+}
+- (void)drawBreaker {
+  const CGFloat k = _k * _scales[touch::kSpeedbreaker];
+  [self put:PSSvgImage(@"speedbreaker", 42 * k) on:_breakerIcon at:CGPointZero color:_breakerLeft ? PS_ACCENT : TD_OFF];
 }
 
-- (CGPoint)steering {
-  return CGPointMake([self left:242], 478 * _k);
-}
-
-- (void)arrange {  // what depends on the race and the settings
-  _pad.hidden = _padMarks.hidden = !_analogue;
+- (void)arrange {  // what depends on the settings and on where the car is
+  _pad.hidden = _knob.hidden = _padMarks.hidden = !_analogue;
   _left.hidden = _right.hidden = _plateMarks.hidden = _analogue;
-  _shift.hidden = !_drag;
-  // The burnout before a drag race only needs the accelerator.
-  _steering.hidden = _pause.hidden = _view.hidden = _reset.hidden = _lookBack.hidden = _handbrake.hidden = _brake.hidden = _burnout;
-  _nitrousIcon.hidden = !_nitrous;
-  _gasTop.hidden = _nitrous;
+  _raceNow.hidden = !_raceNowShown;
 }
 
 - (void)safeAreaInsetsDidChange {
@@ -509,42 +509,44 @@ static CAShapeLayer* Lines(CALayer* in, UIColor* color) {
 
 #pragma mark Fingers
 
-static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { return p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1; }
-
-// Which control is at a point: larger than what is drawn, as thumbs aren't looked at.
+// Which control is at a point: more than what is drawn (touch::Margin), as thumbs aren't looked at. Where two could
+// be, the closest one, or the one on top.
 - (Finger)at:(CGPoint)p {
-  const CGFloat k = _k;
   Finger f;
   f.at = p;
+  const touch::Point at = {p.x / _k, p.y / _k};
+  int best = -1;
+  double least = 0;
+  for (int i = touch::kPause; i <= touch::kSteering; i++) {  // (the gear is the in-game menu's; the speedometer takes none)
+    if (i == touch::kRaceNow && !_raceNowShown) continue;
+    const touch::Box b = [self box:Item(i)];
+    if (!touch::Takes(Item(i), at, b, _analogue)) continue;
+    const double d = touch::Outside(at, b);
+    if (best < 0 || d <= least) best = i, least = d;
+  }
   auto button = [&](uint32_t c) {
     f.hold = Hold::Button;
     f.control = c;
-    return f;
   };
-  if (_burnout) {  // (the only one shown)
-    if (In(p, [self right:1121], 370 * k, _w, kDesignH * k)) f.hold = Hold::Gas;
-    return f;
+  switch (best) {
+    case touch::kPause: button(rt::kTouchPause); break;
+    case touch::kView: button(rt::kTouchView); break;
+    case touch::kReset: button(rt::kTouchReset); break;
+    case touch::kLookBack: button(rt::kTouchLookBack); break;
+    case touch::kHandbrake: button(rt::kTouchHandbrake); break;
+    case touch::kMap: button(rt::kTouchMap); break;
+    case touch::kSpeedbreaker: button(rt::kTouchSpeedbreaker); break;
+    case touch::kRaceNow: button(rt::kTouchRaceNow); break;
+    case touch::kBrake: f.hold = Hold::Brake; break;
+    case touch::kGas: f.hold = Hold::Gas; break;
+    case touch::kSteering: f.hold = Hold::Steer; break;
+    default: break;
   }
-  const CGFloat column = _column;
-  if (std::fabs(p.x - column) < 40 * k) {
-    if (p.y >= 81 * k && p.y < 155 * k) return button(rt::kTouchPause);
-    if (p.y >= 155 * k && p.y < 229 * k) return button(rt::kTouchView);
-    if (p.y >= 229 * k && p.y < 306 * k) return button(rt::kTouchReset);
-  }
-  if (_drag && In(p, [self left:190], 160 * k, [self left:305], 366 * k))
-    return button(p.y < 262 * k ? rt::kTouchShiftUp : rt::kTouchShiftDown);
-  if (std::hypot(p.x - _w / 2, p.y - 543 * k) < 52 * k) return button(rt::kTouchLookBack);
-  if (std::hypot(p.x - [self right:1033], p.y - 352 * k) < 54 * k) return button(rt::kTouchHandbrake);
-  if (In(p, [self left:50], 385 * k, [self left:434], kDesignH * k)) {
-    f.hold = Hold::Steer;
-    return f;
-  }
-  if (In(p, [self right:930], 425 * k, _w, kDesignH * k) || In(p, [self right:1112], 370 * k, _w, kDesignH * k)) f.hold = p.x < [self right:1121] ? Hold::Brake : Hold::Gas;
   return f;
 }
 
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
-  if (self.hidden || !self.userInteractionEnabled) return nil;
+  if (self.hidden || !self.userInteractionEnabled || _editing) return nil;
   return [self at:point].hold != Hold::None ? self : nil;  // (the rest of the screen is the game's)
 }
 
@@ -580,7 +582,6 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
 - (void)releaseAll {
   _fingers.fill(Finger());
   [_touches removeAllObjects];
-  _nitrousUntil = 0;
   _steer = 0;
   [self apply];
 }
@@ -590,28 +591,30 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
   const CFTimeInterval now = CACurrentMediaTime();
   uint32_t held = 0;
   float want = 0;  // steering
+  const touch::Box gas = [self box:touch::kGas], brake = [self box:touch::kBrake];
   for (Finger& f : _fingers) {
     if (f.hold == Hold::Button) held |= f.control;
-    if (f.hold == Hold::Brake && f.at.x >= [self right:1121]) f.hold = Hold::Gas;
+    const touch::Point at = {f.at.x / _k, f.at.y / _k};
+    if (f.hold == Hold::Brake && touch::Takes(touch::kGas, at, gas, _analogue) && touch::Outside(at, gas) < touch::Outside(at, brake))
+      f.hold = Hold::Gas;
     if (f.hold == Hold::Brake) held |= rt::kTouchBrake;
     if (f.hold == Hold::Gas) {  // (until the finger is lifted, wherever it goes)
       held |= rt::kTouchGas;
-      // Coming onto the icon is one press of nitrous, so staying there uses no more shots. Leaving it takes a bit more
-      // than coming onto it, so a thumb at its edge doesn't press twice.
-      const bool on = _nitrous && (f.onNitrous ? f.at.y < 467 * _k && f.at.x > [self right:1105]
-                                               : f.at.y < 450 * _k && f.at.x > [self right:1121]);
-      if (on && !f.onNitrous) _nitrousUntil = now + kNitrousPress;
-      f.onNitrous = on;
+      // Nitrous for as long as the finger is on the icon. Leaving it takes a bit more than coming onto it, so a thumb at
+      // its edge doesn't switch it on and off.
+      const double middle = _centers[touch::kGas].y, size = _scales[touch::kGas];
+      f.onNitrous = f.onNitrous ? at.y < middle - 11.5 * size && at.x > gas.left - 30
+                                : at.y < middle - 28.5 * size && at.x > gas.left - 14;
+      if (f.onNitrous) held |= rt::kTouchNitrous;
     }
     if (f.hold == Hold::Steer) {
-      const CGFloat x = f.at.x - [self steering].x;
+      const double x = at.x - _centers[touch::kSteering].x;
       if (_analogue)
-        want = float(std::clamp<CGFloat>(x / (kPadTravel * _k), -1, 1));  // (the pad stays under the finger)
+        want = float(std::clamp(x / (kPadTravel * _scales[touch::kSteering]), -1.0, 1.0));  // (the pad stays under the finger)
       else
         want = x < 0 ? -1 : 1;
     }
   }
-  if (now < _nitrousUntil) held |= rt::kTouchNitrous;
   const CFTimeInterval dt = std::min(now - _last, 0.1);
   _last = now;
   const bool turned = want != _target;
@@ -642,7 +645,9 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
     lit(_handbrake, rt::kTouchHandbrake);
     lit(_brake, rt::kTouchBrake);
     lit(_gas, rt::kTouchGas);
-    lit(_shift, rt::kTouchShiftUp | rt::kTouchShiftDown);
+    lit(_map, rt::kTouchMap);
+    lit(_breaker, rt::kTouchSpeedbreaker);
+    lit(_raceNow, rt::kTouchRaceNow);
   }
   [CATransaction commit];
 }
@@ -658,32 +663,110 @@ static bool In(CGPoint p, CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1) { retu
     self.hidden = !g.controls;
   }
   if (!g.controls) return;
-  const BOOL shifts = g.drag && !g.burnout;  // (the burnout has no gears to change)
-  const BOOL noShot = g.nitrous && (NoShotLeft(g) || Refilling(g));
-  if (shifts != _drag || g.nitrous != _nitrous || g.burnout != _burnout || noShot != _noShot) {
-    const BOOL burnout = g.burnout != _burnout, bottle = noShot != _noShot;
-    _drag = shifts;
-    _nitrous = g.nitrous;
-    _burnout = g.burnout;
-    _noShot = noShot;
+  const BOOL breakerLeft = g.speedbreaker > 0;
+  if (g.nitrousReady != _ready || breakerLeft != _breakerLeft || g.raceNow != _raceNowShown) {
+    const BOOL bottle = g.nitrousReady != _ready, clock = breakerLeft != _breakerLeft;
+    _ready = g.nitrousReady;
+    _breakerLeft = breakerLeft;
+    _raceNowShown = g.raceNow;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (bottle) [self drawNitrous];
+    if (clock) [self drawBreaker];
     [self arrange];
     [CATransaction commit];
-    if (burnout) {
-      if (_burnout)  // (what is no longer there is let go)
-        for (Finger& f : _fingers)
-          if (f.hold != Hold::Gas) f.hold = Hold::None;
-      [self apply];
-    }
   }
-  _speedo.hidden = !g.speedo || g.burnout;
-  if (!_speedo.hidden) [_speedo show:g];
-  if (_steer != _target || _held & rt::kTouchNitrous)
-    [self apply];  // (the wheel is still turning, or nitrous is pressed for a moment)
+  _speedo.hidden = !g.speedo;
+  if (g.speedo) [_speedo show:g];
+  if (_steer != _target)
+    [self apply];  // (the wheel is still turning)
   else
     _last = CACurrentMediaTime();
+}
+
+#pragma mark Edit Positions
+
+- (instancetype)initForScreen:(CGSize)screen safeArea:(UIEdgeInsets)safe {
+  if ((self = [self initWithFrame:CGRectZero])) {
+    _editing = YES;
+    _editScreen = screen;
+    _editSafe = safe;
+    _gear = Plate(self.layer, false);
+    _ready = _breakerLeft = _raceNowShown = YES;
+    self.hidden = NO;
+    [self fade];
+    rt::DriveGauges g;  // (what they look like)
+    g.speed = 128, g.gear = 5;
+    g.nitrous = 0.85f, g.nitrousReady = true;
+    g.speedbreaker = 0.72f;
+    [_speedo show:g];
+  }
+  return self;
+}
+
+- (void)edited {
+  [self readLayout];
+  [self setNeedsLayout];
+  [self layoutIfNeeded];
+}
+
+- (CGRect)safeArea {
+  const touch::Box b = touch::SafeArea(_screen);
+  return CGRectMake(b.left * _k, b.top * _k, (b.right - b.left) * _k, (b.bottom - b.top) * _k);
+}
+
+- (CGRect)frameOf:(NSInteger)item {
+  const touch::Box b = [self box:Item(item)];
+  return CGRectMake(b.left * _k, b.top * _k, (b.right - b.left) * _k, (b.bottom - b.top) * _k);
+}
+
+- (double)scaleOf:(NSInteger)item {
+  return _scales[item];
+}
+
+- (CGFloat)cornerOf:(NSInteger)item {
+  const CGFloat k = _k * _scales[item];
+  switch (item) {
+    case touch::kBrake:
+    case touch::kGas:
+    case touch::kSteering: return 32.5 * k;
+    case touch::kSpeedo: return 22 * k;
+    default: return [self frameOf:item].size.height / 2;
+  }
+}
+
+- (NSInteger)itemAt:(CGPoint)p {
+  const touch::Point at = {p.x / _k, p.y / _k};
+  NSInteger best = NSNotFound;
+  double least = 24;  // (as small as they may be: this much around them counts too)
+  for (int i = 0; i < touch::kItems; i++) {
+    const double d = touch::Outside(at, [self box:Item(i)]);
+    if (d <= least) best = i, least = d;
+  }
+  return best;
+}
+
+- (void)move:(NSInteger)item to:(CGPoint)p {
+  touch::Point half = touch::Half(Item(item), _analogue);
+  half.x *= _scales[item], half.y *= _scales[item];
+  touch::Point c = touch::Inside({p.x / _k, p.y / _k}, half, touch::SafeArea(_screen));
+  if (item == touch::kSteering && _analogue) c.x -= touch::kPadFromPlates.x, c.y -= touch::kPadFromPlates.y;
+  c.x -= _screen.w / 2;
+  _saved[item] = c;
+  _moved[item] = true;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  [self place];
+  [CATransaction commit];
+}
+
+- (void)keepMoves {
+  PSSettings* st = PSSettings.shared;
+  NSMutableDictionary* at = [NSMutableDictionary dictionary];
+  for (int i = 0; i < touch::kItems; i++)
+    if (_moved[i]) at[@(touch::kItemIds[i])] = @[ @(std::round(_saved[i].x * 10) / 10), @(std::round(_saved[i].y * 10) / 10) ];
+  st.touchPositions = at;
+  [st save];
 }
 
 @end

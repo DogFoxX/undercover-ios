@@ -12,29 +12,15 @@
 
 #include "game_speed.h"
 #include "rt.h"
-#include "touch_drive.h"
 #include "touch_ui.h"
 
 namespace rt {
 
-// Touch on the game's screens and touch driving (touch_ui.h, touch_drive.h): a controller is needed.
-void TouchTap(double, double, double, double) {}
-PadState TouchPad(uint32_t, const PadState& pad) { return pad; }
-bool PlayedByTouch() { return false; }
-void NoteTap() {}
-void NoteController(uint32_t, const PadState&) {}
+// Touch on the game's own screens (touch_ui.h): the menu pad instead.
 GameKeyboard KeyboardState() { return {}; }
 void KeyboardDone(const std::string&) {}
 void KeyboardCancel() {}
 void SetSkipStartScreen(bool) {}
-void TouchReset() {}
-void SetTouchDrive(uint32_t, float) {}
-void TouchDrive(uint32_t, PadState*) {}
-void SetLaunchControl(bool) {}
-void SetTouchMinimap(double, double, double, double, double) {}
-DriveGauges TouchGauges() { return {}; }
-bool RaceGaugesUp() { return false; }
-void TouchDriveReset() {}
 
 // The input lag timeline (game_speed.h).
 void LatMark(char what) {

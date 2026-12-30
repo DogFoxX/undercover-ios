@@ -323,6 +323,18 @@ ProStreet's addresses are marked PS. Its image is at `90000000` here (+`0E000000
 - **Hood cameras**: `LatOffset` (class `82DB3963`, field `DDF7170C`) is how far to the side: 0 in Undercover's, but -0.35 in the common `hood`; about -0.35 m in ProStreet's.
 - **ProStreet's packed archives** (`50BOOST.BIN`, magic `0FF512ED`): from +10 a table of unpacked sizes, one for each 128 KB of the file; each of those is LZX (window 17) in frames of 32 KB with the packed size before each.
 
+## The driving HUD
+
+FEng (`HUD_SingleRace.fng`), used by `touch_drive.cpp`.
+
+- **FEngHud**: made in `824A5F80`, its 28 parts in `824A6158` (list at +2F8). Mask of the parts shown at +368 (64 bits), +370 loaded, +28 the package's name. `824A7928` (hud, player) works the mask out, `824A81E0` shows and hides, `824A6CE0` (hud, player, dt) updates each frame.
+- **Parts, by bit**: 0 tachometer (`824A0D58`), 2 nitrous (`824A06C8`), 3 speedbreaker (`824ABD78`), 4 radar detector, 5 race over, 6 message, 8 race info, 9 pursuit info, 10 distance, 11 style points, 12 cops and robbers, 13 and 14 lists of drivers, 15 fade to black, 16 time extension, 17 wrong way, 18 minimap (`82498470`, also at `[832AA298]`, update `82499960`), 19 event marker (`824A8F28`, by `[83778D64]`), 20 countdown, 21 split time, 22 heat, 23 damage, 26 infractions, 27 phone. 6, 7 and 15 are on whenever the HUD is. Seen: free `C4C88DD`, race `C76A9FD`, scene `100000`.
+- **Tachometer**: its values at +68, read again by the function at +8 of their table (`82390CC8`): +C speed, +10 1 = km/h, +14 gear (0 R, 1 N, 2 first).
+- **Values** (`831B9D70`): groups at +10 car, +14 race, +2C online. A group's function +10 gives a float, +20 an int: (object, number, where to, player, -1, -1). 2007 nitrous left, 2008 it may be used (not without a kit, below ~10 mph, right after use, in a race's first seconds), 2009 speedbreaker left, 3010 in an event, 9009 online.
+- **Race Now**: `824A7110` takes action 73 if 9009 is 0, `[83778D64]` has an event and there is no 3010. The actions' names: `831ADD88`.
+- **Minimap**: its middle at +BC, +C0, which tiles, icons and route go by. The game moves it 120 to the left once itself (`8249B268`, 16:9), so take the place it has now as the base. The group `1603009E` around it is held in place by its script `WIDE`: move the group in it, `157C5B37`. `1722D698` in that is a text parked below the screen: move it back.
+- **Objects**: event marker `2F5A213E`; busted and cooldown bars `BUST_BOARD`. `823FDD18` (package, hash) finds one. +4 next, +10 hash, +18 type, +1C flags (1 hidden, `02400000` work out again), +2C data (+1C x, +20 y), +54 script (+30 its name), +64 first child.
+
 ## Finding ProStreet's routines here
 
 The engine is the same with other addresses. D3D's device has the same layout (the fence's address at `+0x2A90`, the last fence issued at `+0x2A9C`, checked in `8292E530`), so has much of the code: compare the two programs' instructions with the addresses and offsets masked out.

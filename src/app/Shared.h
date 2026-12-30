@@ -182,13 +182,19 @@ typedef struct {
 @property(nonatomic) double gyroDeadzone;
 @property(nonatomic) BOOL gyroRollOverlay;
 + (NSArray<NSNumber*>*)gyroRotations;  // 25, 35, 45
-// Touch driving controls (Controls tab, "Touch Controls"; src/app/TouchDrive.h): there while a race is
+// Touch driving controls (Controls tab, "Touch Controls"; src/app/TouchDrive.h): there while the car is
 // driven without a controller. touchSteering: "buttons" (default) | "analogue". phoneVibration: the
-// game's rumble on the phone's own haptics, without a controller. dragLaunchControl: see rt::SetLaunchControl.
+// game's rumble on the phone's own haptics, without a controller.
 @property(nonatomic, copy) NSString* touchSteering;
 @property(nonatomic) BOOL phoneVibration;
-@property(nonatomic) BOOL dragLaunchControl;
 @property(nonatomic) NSInteger touchOpacity;  // 10..100 in steps of 5: the controls (the speedometer: its background)
+// "Edit Positions" (src/app/TouchEdit.h): where the controls were moved to: a control's id (touch_layout.h) to its
+// middle, x from the middle of the screen and y from its top, in design pixels. What isn't in it is where it is by
+// default. touchScale: the size of them all, 50..200% in steps of 5; touchScales: a control's own size on top of that
+// (its id to a factor), what isn't in it is 1.
+@property(nonatomic, copy) NSDictionary<NSString*, NSArray<NSNumber*>*>* touchPositions;
+@property(nonatomic) NSInteger touchScale;
+@property(nonatomic, copy) NSDictionary<NSString*, NSNumber*>* touchScales;
 + (NSArray<NSString*>*)touchSteerings;
 + (NSString*)touchSteeringName:(NSString*)mode;
 // Remapped driving controls (Controls tab, "Remap Controls"; src/runtime/remap.h): each driving

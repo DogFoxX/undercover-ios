@@ -15,6 +15,7 @@
 #import "Remap.h"
 #import "Shared.h"
 #import "Sheet.h"
+#import "TouchEdit.h"
 
 #include <copyfile.h>
 #include <sys/stat.h>
@@ -88,9 +89,15 @@ enum PSTab : NSInteger { kTabDisplay, kTabPerformance, kTabGame, kTabControls, k
 // The game screen is presented over the launcher, the window's root: iOS asks
 // the root about edge gestures and the home indicator, so pass those to it.
 - (UIViewController*)childViewControllerForScreenEdgesDeferringSystemGestures {
-  return [self.presentedViewController isKindOfClass:PSGame.class] ? self.presentedViewController : nil;
+  return [self wholeScreen];
 }
 - (UIViewController*)childViewControllerForHomeIndicatorAutoHidden {
+  return [self wholeScreen];
+}
+- (UIViewController*)wholeScreen {  // the game, or "Edit Positions" (over the Settings sheet)
+  UIViewController* top = self.presentedViewController;
+  while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top = top.presentedViewController;
+  if ([top isKindOfClass:PSTouchEditor.class]) return top;
   return [self.presentedViewController isKindOfClass:PSGame.class] ? self.presentedViewController : nil;
 }
 @end
@@ -1303,16 +1310,22 @@ static NSString* PSCash(int64_t cash) {
                                   st.rightStickDeadzone = v;
                                   [st save];
                                 }]];
-  // Not ported yet (src/runtime/unported.cpp): gyroSettings: and touchSettings: go here.
+  // Not ported yet: gyro steering (gyroSettings: goes here).
+  [self touchSettings:page];
 }
 
 // "Remap Controls": a row that opens its sheet (Remap.h).
 - (UIView*)remapRow {
+  return [self row:@"Remap Controls" help:@"Set in-game controls to Configuration 1" opens:^UIViewController* { return PSRemapSheet(); }];
+}
+
+// A row that opens a screen of its own.
+- (UIView*)row:(NSString*)title help:(NSString*)help opens:(UIViewController* (^)(void))screen {
   UIButton* row = [UIButton buttonWithType:UIButtonTypeCustom];
-  row.accessibilityLabel = @"Remap Controls";
-  UILabel* t = PSBody(@"Remap Controls");
+  row.accessibilityLabel = title;
+  UILabel* t = PSBody(title);
   t.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
-  UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ t, PSHelp(@"Set in-game controls to Configuration 1") ]];
+  UIStackView* text = [[UIStackView alloc] initWithArrangedSubviews:@[ t, PSHelp(help) ]];
   text.axis = UILayoutConstraintAxisVertical;
   text.spacing = 2;
   UIImageView* chevron = [[UIImageView alloc]
@@ -1333,7 +1346,7 @@ static NSString* PSCash(int64_t cash) {
     [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
   ]];
   __weak PSLauncher* weakSelf = self;
-  [row addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf show:PSRemapSheet()]; }]
+  [row addAction:[UIAction actionWithHandler:^(UIAction*) { [weakSelf show:screen()]; }]
       forControlEvents:UIControlEventTouchUpInside];
   return row;
 }
@@ -1439,9 +1452,13 @@ static NSString* PSCash(int64_t cash) {
                                  st.touchSteering = v;
                                  [st save];
                                }];
-  [mode addHelp:PSHelp(@"Touch controls show in a race when no controller is connected, or when you tap the screen. Set "
+  [mode addHelp:PSHelp(@"Touch controls show while you drive when no controller is connected, or when you tap the screen. Set "
                        @"in-game controls to Configuration 1")];
   [s addArrangedSubview:mode];
+  [s addArrangedSubview:[self divider]];
+  [s addArrangedSubview:[self row:@"Edit Positions"
+                             help:@"Move the touch controls where you want them, and change their size"
+                            opens:^UIViewController* { return [PSTouchEditor new]; }]];
   [s addArrangedSubview:[self divider]];
   [s addArrangedSubview:[self gyroSlider:@"Opacity"
                                     help:@"How solid the touch controls look. For the speedometer, only its background changes"
@@ -1460,17 +1477,6 @@ static NSString* PSCash(int64_t cash) {
                             action:@selector(phoneVibrationChanged:)];
   if (!haptics) [self grey:vibration];
   [s addArrangedSubview:vibration];
-  [s addArrangedSubview:[self divider]];
-  [s addArrangedSubview:[self toggle:@"Drag Launch Control"
-                                help:@"Keeps the RPM in the green range while you hold the accelerator before a drag "
-                                     @"race. Shift up to launch"
-                                  on:st.dragLaunchControl
-                              action:@selector(launchControlChanged:)]];
-}
-
-- (void)launchControlChanged:(UISwitch*)sw {
-  PSSettings.shared.dragLaunchControl = sw.on;
-  [PSSettings.shared save];
 }
 
 - (void)phoneVibrationChanged:(UISwitch*)sw {

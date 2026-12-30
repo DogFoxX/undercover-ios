@@ -16,6 +16,7 @@
 
 #include "gyro.h"
 #include "rt.h"
+#include "touch_drive.h"
 
 using namespace rt;
 
@@ -228,14 +229,20 @@ PPC_FUNC(sub_82B32628) {
   if (g_card && uint32_t(ctx.lr) == 0x82B32888 && base[kCardUp] && Driving()) {
     const uint32_t name = Ld32(ctx.r29.u32 + 8);
     if (name >= 0xA0000000 && name < 0xC0000000 && !memcmp(Host(name + 8), "OVERLAY_901", 12)) {
-      const uint32_t y = Ld32(0x832AB874) + Ld16(0x832AB880) * 0x58 + 0x34;
-      const uint32_t was = Ld32(y);
-      float at;
-      memcpy(&at, &was, 4);
-      at += kCardMove;
-      uint32_t now;
-      memcpy(&now, &at, 4);
-      St32(y, now);
+      const uint32_t place = Ld32(0x832AB874) + Ld16(0x832AB880) * 0x58 + 0x30;
+      float mapX, mapY;  // (with the minimap, which is elsewhere while touch controls are used)
+      TouchMinimapMoved(&mapX, &mapY);
+      auto move = [](uint32_t a, float by) {
+        const uint32_t was = Ld32(a);
+        float at;
+        memcpy(&at, &was, 4);
+        at += by;
+        uint32_t now;
+        memcpy(&now, &at, 4);
+        St32(a, now);
+      };
+      move(place, mapX);
+      move(place + 4, kCardMove + mapY);
     }
   }
   __imp__sub_82B32628(ctx, base);

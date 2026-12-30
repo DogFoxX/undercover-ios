@@ -13,6 +13,7 @@
 #include "../core/log.h"
 #include "../core/profiles.h"
 #include "../runtime/remap.h"
+#include "touch_layout.h"
 
 // What @available calls for versions newer than the one the app is built for. It is
 // part of clang's runtime library for iOS, which isn't there when building on Windows.
@@ -283,6 +284,23 @@ NSString* PSPlayTime(int64_t s) {
   return [self.performanceOverlay isEqualToString:@"detailed"];
 }
 
+// The saved positions and sizes, without anything that isn't one.
+static NSDictionary* TouchPositions(NSDictionary* saved) {
+  NSMutableDictionary* all = [NSMutableDictionary dictionary];
+  for (const char* id : touch::kItemIds) {
+    NSArray* at = saved[@(id)];
+    if (![at isKindOfClass:NSArray.class] || at.count != 2) continue;
+    if ([at[0] isKindOfClass:NSNumber.class] && [at[1] isKindOfClass:NSNumber.class]) all[@(id)] = at;
+  }
+  return all;
+}
+static NSDictionary* TouchScales(NSDictionary* saved) {
+  NSMutableDictionary* all = [NSMutableDictionary dictionary];
+  for (const char* id : touch::kItemIds)
+    if (NSNumber* own = saved[@(id)]; [own isKindOfClass:NSNumber.class] && own.doubleValue > 0) all[@(id)] = own;
+  return all;
+}
+
 + (instancetype)shared {
   static PSSettings* s;
   static dispatch_once_t once;
@@ -417,9 +435,13 @@ NSString* PSPlayTime(int64_t s) {
   if ([d[@"gyroRollOverlay"] isKindOfClass:NSNumber.class]) self.gyroRollOverlay = [d[@"gyroRollOverlay"] boolValue];
   if ([PSSettings.touchSteerings containsObject:d[@"touchSteering"]]) self.touchSteering = d[@"touchSteering"];
   if ([d[@"phoneVibration"] isKindOfClass:NSNumber.class]) self.phoneVibration = [d[@"phoneVibration"] boolValue];
-  if ([d[@"dragLaunchControl"] isKindOfClass:NSNumber.class]) self.dragLaunchControl = [d[@"dragLaunchControl"] boolValue];
   if ([d[@"touchOpacity"] isKindOfClass:NSNumber.class])
     self.touchOpacity = std::clamp<NSInteger>(lround([d[@"touchOpacity"] doubleValue] / 5) * 5, 10, 100);
+  if ([d[@"touchPositions"] isKindOfClass:NSDictionary.class]) self.touchPositions = TouchPositions(d[@"touchPositions"]);
+  if ([d[@"touchScale"] isKindOfClass:NSNumber.class])
+    self.touchScale = std::clamp<NSInteger>(lround([d[@"touchScale"] doubleValue] / touch::kStepPercent) * touch::kStepPercent,
+                                            touch::kLeastPercent, touch::kMostPercent);
+  if ([d[@"touchScales"] isKindOfClass:NSDictionary.class]) self.touchScales = TouchScales(d[@"touchScales"]);
   // (not "driveBinds": up to 0.1.0-11 that held ProStreet's defaults, which nobody could change)
   if ([d[@"driveControls"] isKindOfClass:NSDictionary.class]) {
     NSMutableDictionary* binds = [PSSettings.defaultDriveBinds mutableCopy];
@@ -503,8 +525,10 @@ NSString* PSPlayTime(int64_t s) {
   self.gyroRollOverlay = YES;
   self.touchSteering = @"buttons";
   self.phoneVibration = YES;
-  self.dragLaunchControl = YES;
   self.touchOpacity = 75;
+  self.touchPositions = @{};
+  self.touchScale = 100;
+  self.touchScales = @{};
   self.driveBinds = PSSettings.defaultDriveBinds;
 }
 
@@ -585,8 +609,10 @@ NSString* PSPlayTime(int64_t s) {
     @"gyroRollOverlay" : @(self.gyroRollOverlay),
     @"touchSteering" : self.touchSteering,
     @"phoneVibration" : @(self.phoneVibration),
-    @"dragLaunchControl" : @(self.dragLaunchControl),
     @"touchOpacity" : @(self.touchOpacity),
+    @"touchPositions" : self.touchPositions,
+    @"touchScale" : @(self.touchScale),
+    @"touchScales" : self.touchScales,
     @"driveControls" : self.driveBinds,
   };
 }

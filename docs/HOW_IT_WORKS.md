@@ -177,11 +177,13 @@ The overhauls are mods for the PC game. The app has none of their files: it take
   and picked as the game starts. Springs, shocks and ride height are Undercover's, whose streets are bumpier than ProStreet's
   tracks, and a car that tips over with wheels off the road gets a lower centre of gravity until it is back on them.
   The slipstream is ProStreet's too. The career's first car has the parts of ProStreet's first car and an engine package.
+- **Touch driving controls** (`touch_drive.cpp`, `src/app/TouchDrive.mm`): the app draws the buttons and a speedometer
+  and presses the controller's buttons for them. The game's HUD is told not to show its dial, and its minimap and the
+  markers at the bottom are moved out of the way.
 - **Music in Free Roam** (`free_music.cpp`) asks the game's own music player for the races' songs.
 
 ## Not done yet
 
 The app and runtime come from the [ProStreet port](https://github.com/DogFoxX/prostreet-ios). What
-that one does with hooks in ProStreet's own routines has to be found again in Undercover: touch and
-gyro.
-`src/runtime/unported.cpp` stands in for them, and the launcher doesn't show their settings.
+that one does with hooks in ProStreet's own routines has to be found again in Undercover: gyro, and taps on
+the game's own menus (a small pad with a controller's buttons is on the screen there instead).

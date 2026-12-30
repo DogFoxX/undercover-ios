@@ -19,7 +19,7 @@
 > updates and no DLC. You provide them yourself, from your own copy of the game.
 
 > [!WARNING]
-> Early days: the first goal is to get the game running. A controller is needed.
+> Early days: the first goal is to get the game running. Best with a controller; it can be driven by touch as well.
 
 ## About
 
@@ -32,7 +32,7 @@ operating system, the Metal renderer for its graphics chip, the audio, and the i
 
 ## Running the game
 
-You need an iPhone or iPad on iOS 18 or newer, a controller, and your own US Xbox 360 copy of
+You need an iPhone or iPad on iOS 18 or newer, and your own US Xbox 360 copy of
 Need for Speed Undercover as an `.iso`, with Title Update 3.
 
 1. **Sideload the IPA.** It is unsigned: install it with the signing app of your choice.

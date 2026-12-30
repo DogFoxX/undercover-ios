@@ -17,6 +17,7 @@
 #import "PadNav.h"
 #import "Remap.h"
 #import "Shared.h"
+#import "MenuPad.h"
 #import "TouchDrive.h"
 
 #include <algorithm>
@@ -974,10 +975,9 @@ static GCController* PadController(uint32_t user) {  // as PollControllers numbe
   return nil;
 }
 
-// Drag Launch Control and Phone Vibration, at the start and from the in-game menu.
+// Phone Vibration, at the start and from the in-game menu.
 static void ApplyTouchSettings() {
   PSSettings* st = PSSettings.shared;
-  rt::SetLaunchControl(st.dragLaunchControl);
   g_phoneRumble = st.phoneVibration && CHHapticEngine.capabilitiesForHardware.supportsHaptics;
   if (!g_phoneRumble) {
     [g_phoneMotor stop];
@@ -1245,6 +1245,16 @@ static UIView* PSMessageBox(UIView* content, UIEdgeInsets m, CGFloat opacity) {
 
 static const CGFloat kGearSize = 40;  // (44, the usual touch target, less 10%)
 
+// The gear takes touches around it too once it is made small ("Edit Positions"): at least as large as it is at 100%.
+@interface PSGearButton : UIButton
+@end
+@implementation PSGearButton
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent*)event {
+  const CGFloat more = std::max<CGFloat>(0, (kGearSize - self.bounds.size.width) / 2);
+  return CGRectContainsPoint(CGRectInset(self.bounds, -more, -more), p);
+}
+@end
+
 // The Performance Overlay page's choices. The FPS counter is the Display
 // tab's setting, which shows only while the overlay itself is off.
 static NSArray<NSString*>* PSOverlayChoices(void) {
@@ -1304,7 +1314,7 @@ static NSArray<NSArray*>* NoobChoices() {
 @implementation PSGameMenu {
   __weak UIView* _host;
   void (^_apply)(NSString*);
-  UIView* _gearBox;
+  UIButton* _gearBox;
   UIView* _dismiss;              // catches taps outside the panel while it is open
   UIView* _panel;
   CGPoint _modOffset;            // the overhaul's page, scrolled, before one of its choices was opened
@@ -1322,7 +1332,7 @@ static NSArray<NSArray*>* NoobChoices() {
   _host = host;
   _apply = apply;
   UIImage* gear = PSSymbol(@"gearshape.fill", 18, UIImageSymbolWeightRegular);
-  UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+  UIButton* b = [PSGearButton buttonWithType:UIButtonTypeSystem];
   [b setImage:gear forState:UIControlStateNormal];
   b.tintColor = UIColor.whiteColor;
   b.backgroundColor = PSOverlayBackground(1);
@@ -1356,6 +1366,7 @@ static NSArray<NSArray*>* NoobChoices() {
 
 - (void)placeGear:(CGPoint)center size:(CGFloat)size {
   if (size <= 0 || (size == _gearAtSize && CGPointEqualToPoint(center, _gearAt))) return;
+  if (_panel) return;  // (once the menu is closed: it is placed beside the gear)
   UIView* host = _host;
   if (!host) return;
   _gearAt = center;
@@ -1369,6 +1380,7 @@ static NSArray<NSArray*>* NoobChoices() {
   ];
   [NSLayoutConstraint activateConstraints:_gearPlace];
   _gearBox.layer.cornerRadius = size / 2;
+  [_gearBox setImage:PSSymbol(@"gearshape.fill", 18 * size / kGearSize, UIImageSymbolWeightRegular) forState:UIControlStateNormal];
 }
 
 - (void)setDimmed:(BOOL)dimmed {
@@ -1850,7 +1862,9 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     back(@"Controls", nil);
     [self row:@"Controller" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
         action:^{ [weak go:@"controller"]; }];
-    // Not ported yet (src/runtime/unported.cpp): Gyro Settings and Touch Controls (the pages "gyro", "touch") go here.
+    [self row:@"Touch Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
+        action:^{ [weak go:@"touch"]; }];
+    // Not ported yet: Gyro Settings (the page "gyro") goes here.
   } else if ([_page isEqualToString:@"controller"]) {  // (as the launcher's Controller section)
     back(@"Controller", @"controls");
     [self row:@"Remap Controls" detail:nil checked:NO checkSlot:YES chevron:@"chevron.right" enabled:YES bold:NO
@@ -1903,13 +1917,6 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
            apply(@"touch");
            [weak build];
          }];
-    [self row:@"Drag Launch Control" detail:nil checked:st.dragLaunchControl checkSlot:YES chevron:nil enabled:YES bold:NO
-       action:^{
-         st.dragLaunchControl = !st.dragLaunchControl;
-         [st save];
-         apply(@"touch");
-         [weak build];
-       }];
   } else if ([_page isEqualToString:@"touchSteering"]) {
     back(@"Steering Mode", @"touch");
     for (NSString* mode in PSSettings.touchSteerings)
@@ -2305,7 +2312,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   PSKeyboardOverlay* _keyboard;  // a text field over the game's on-screen keyboard
   PSPadNav* _remapPad;           // the controller in Remap Controls over the game (nil: not open)
   NSOperationQueue* _gyroQueue;   // gyro steering's readings (nil: off)
-  PSTouchDrive* _touch;           // the touch driving controls (hidden but in a race without a controller)
+  PSTouchDrive* _touch;           // the touch driving controls (hidden but while the car is driven without a controller)
+  PSMenuPad* _menuPad;            // the controller's buttons for everywhere else in the game, played by touch
   NSLayoutConstraint* _rollBottom;  // the roll bar's: above Look Back while those show
   PSGyroRollBar* _rollBar;        // the roll over the game (nil: gyro steering off)
   UIInterfaceOrientation _gyroLandscape;
@@ -2359,13 +2367,16 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _metal = [[PSMetalView alloc] initWithFrame:self.view.bounds];
   _metal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _metal.backgroundColor = UIColor.blackColor;
-  // Touch on the game's own screens (a tap counts when the finger lifts; what is over the game has its own).
+  // A tap on the game: it is played by touch from then on (what is over the game takes its own).
   [_metal addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameTapped:)]];
   [self.view addSubview:_metal];
   _touch = [[PSTouchDrive alloc] initWithFrame:self.view.bounds];  // (under everything else over the game)
   _touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   _touch.dimmedOpacity = kGearDimmed;
   [self.view addSubview:_touch];
+  _menuPad = [[PSMenuPad alloc] initWithFrame:self.view.bounds];
+  _menuPad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  [self.view addSubview:_menuPad];
   _keyboard = [[PSKeyboardOverlay alloc] initWithHost:self.view];
   // Errors and "Quitting…" only: the load screen is the pipeline prebuild's.
   _status = PSBody(@"");
@@ -2382,17 +2393,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
 }
 
 - (void)gameTapped:(UITapGestureRecognizer*)tap {
-  if (!_running || _quitting) return;
-  if (rt::Driving()) {
-    rt::NoteTap();  // (with a controller connected: this shows the touch controls)
-    if (!rt::RaceGaugesUp()) {  // a race's introduction: any tap is A, which goes on
-      rt::SetTouchDrive(rt::kTouchHandbrake, 0);
-      rt::SetTouchDrive(0, 0);  // (held long enough for the game all the same)
-    }
-    return;
-  }
-  const CGPoint p = [tap locationInView:_metal];
-  rt::TouchTap(p.x, p.y, _metal.bounds.size.width, _metal.bounds.size.height);
+  if (_running && !_quitting) rt::NoteTap();
 }
 
 // Load screen (DESIGN.md): the hold-to-quit notice's text and progress bar,
@@ -2491,6 +2492,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _menu.available = NO;
   if (until != rt::Startup::Loading) {  // what is pressed or heard behind it isn't the player's
     [_touch releaseAll];
+    [_menuPad releaseAll];
     GivePads(PadsTo::App);
     PSAudioMute(true);
   }
@@ -3199,6 +3201,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
     ApplyDeadzones();
   } else if ([what isEqualToString:@"touch"]) {
     [_touch settingsChanged];
+    [_menuPad settingsChanged];
     ApplyTouchSettings();
   } else if ([what isEqualToString:@"gyroTune"]) {
     [self tuneGyro];
@@ -3240,6 +3243,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (!_running || _quitting || self.presentedViewController) return;
   rt::HoldRacePaused(true);
   [_touch releaseAll];
+  [_menuPad releaseAll];
   GivePads(PadsTo::App);
   PSSheet* sheet = PSRemapSheet();
   __weak PSGame* weakSelf = self;
@@ -3322,10 +3326,11 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (_running && !_quitting) [_keyboard tickWithPad:PadConnected()];
   if (_running && !_quitting) {
     [_touch tick];
+    [_menuPad tick:rt::PlayedByTouch() && !_touch.shown && !_startMessage];
     [_menu placeGear:_touch.gearCenter size:_touch.gearSize];
     _touch.dimmed = _menu.dimmed;  // (Pause, Change View and Reset Car, with the gear)
     if (_rollBar) {
-      const CGFloat over = _touch.shown ? _touch.lookBackTop - 6 - CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame) : -10;
+      const CGFloat over = _touch.shown ? std::min<CGFloat>(-10, _touch.lookBackTop - 6 - CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame)) : -10;
       if (std::fabs(_rollBottom.constant - over) > 0.5) _rollBottom.constant = over;
     }
   }
@@ -3414,6 +3419,7 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   if (_paused || _quitting) return;
   _paused = YES;
   [_touch releaseAll];
+  [_menuPad releaseAll];
   PS_LOG("game", "app leaving the foreground: pausing the game");
   // (while still booting there may be no GPU thread to wait for yet: it holds
   // as soon as it starts)
@@ -3568,7 +3574,8 @@ static BOOL OnlyAtPlay(NSString* name, NSString* value) { return [name isEqualTo
   _quitting = YES;
   [_keyboard close];
   [_touch releaseAll];
-  _touch.hidden = YES;
+  [_menuPad releaseAll];
+  _touch.hidden = _menuPad.hidden = YES;
   [_link invalidate];
   _link = nil;
   [_overlay stop];

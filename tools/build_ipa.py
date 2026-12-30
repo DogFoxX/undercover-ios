@@ -383,6 +383,8 @@ def main():
     assets = os.path.join(ROOT, "assets")
     for name in ("hero.png", "director-hero.png", "reformed-hero.png", "uce-hero.png"):  # the launcher's hero image, and an overhaul's
         shutil.copy(os.path.join(assets, name), app_dir)
+    if os.path.exists(os.path.join(assets, "touch-normal.jpg")):  # behind the touch controls in "Edit Positions"
+        shutil.copy(os.path.join(assets, "touch-normal.jpg"), app_dir)
     # the shaders and pipelines the game uses, built at its first start (tools/pipeline_list.py)
     subprocess.run([sys.executable, os.path.join(ROOT, "tools", "pipeline_list.py"), "build"], check=True)
     shutil.copy(os.path.join(ROOT, "out", "pipelines.bin"), app_dir)

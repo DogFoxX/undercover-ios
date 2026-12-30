@@ -1,11 +1,9 @@
 #pragma once
-// Touch on the game's own screens: menus, dialogs, button prompts, the career
-// map, option values. Not the car's controls: in a race nothing is done.
+// Whether the game is played by touch, and the buttons of the app's own menu pad (src/app/TouchDrive.mm).
 //
-// The menu engine (FEng) still has the PC version's mouse, switched off on the
-// console. A tap is given to it as a click; the few things the console's code
-// ignores (rows, map hubs, option values) are put right in the game's handlers
-// (touch_ui.cpp). A tap on a button prompt ("A Select") presses that button.
+// Undercover's screens don't take a tap themselves yet, as ProStreet's do in its port (its touch_ui.cpp gives them to
+// the menu engine's mouse): the pause menu and the map are of another kind. So a small pad with the controller's
+// buttons is there in the menus. The keyboard and Skip Start Screen aren't ported (unported.cpp).
 #include <cstdint>
 #include <string>
 
@@ -13,19 +11,19 @@
 
 namespace rt {
 
-// A finger was tapped (lifted without moving) at x, y of a screen w x h, the
-// game's picture centred in it as large as fits. Any thread; what it does
-// happens on the game's thread at its next frame.
-void TouchTap(double x, double y, double w, double h);
+// The menu pad's buttons that are held (kPad bits, input.h, and these two) and its stick (-1 .. 1, up is positive). Any thread. A button
+// let go at once is still held long enough for the game to see it.
+enum : uint32_t { kMenuLeftTrigger = 1u << 16, kMenuRightTrigger = 1u << 17 };
+void SetTouchMenu(uint32_t buttons, float x, float y);
 
-// What the game reads from controller `user`: `pad` with the button a tap
-// presses. Without any controller connected, the first tap connects one of its
+// What the game reads from controller `user`: `pad` with the menu pad's buttons.
+// Without any controller connected, the first tap connects one of its
 // own, until a real one is there (xam.cpp).
 PadState TouchPad(uint32_t user, const PadState& pad);
 // Whether the game is played by touch: with that one, or with a controller connected but the screen tapped since its
 // last button press.
 bool PlayedByTouch();
-void NoteTap();  // the screen was tapped (TouchTap does it too)
+void NoteTap();  // the screen was tapped
 void NoteController(uint32_t user, const PadState& pad);  // a controller as it is, at each reading
 
 // The game's on-screen keyboard (Keyboard.fng: an alias, Code Entry, names). The app puts a text
